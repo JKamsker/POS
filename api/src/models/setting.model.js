@@ -4778,6 +4778,18 @@ class SettingModel extends BaseModel {
             // Remove _id to let MongoDB generate a new one to avoid conflicts
             const insertData = { ...backupData };
             delete insertData._id;
+            if (collectionName === 'sales') {
+              /* Its fiscal registration was voided with the deletion. Restored,
+                 it is a new receipt for this installation's fiscal register. */
+              delete insertData.efr;
+              delete insertData.efr_returns;
+              const tag = await require('../utils/installation-tag').installationTag(
+                await BaseModel.getDb()
+              );
+              if (tag) {
+                insertData.origin_installation = tag;
+              }
+            }
 
             const result = await targetCollection.insertOne(insertData);
           }

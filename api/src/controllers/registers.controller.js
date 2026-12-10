@@ -17,17 +17,18 @@ const efr = require('../services/efr-fiscalization');
  * balance, cash in/out are pay-in/pay-out, closing it is the Z report.
  * Run after the register change succeeded and never fails it.
  */
-function registerEfr(controller, req, event) {
+function registerEfr(scope, req, event) {
   const user = req.user || {};
   return efr.quietly(`register ${event.type}`, () =>
-    efr.recordEvent(
-      {
-        licenseId: controller.registerModel?.licenseId,
-        branchId: controller.registerModel?.branchId,
-      },
-      { ...event, actor: { id: user._id, name: user.username || user.name } }
-    )
+    efr.recordEvent(scope, { ...event, actor: { id: user._id, name: user.username || user.name } })
   );
+}
+
+/* The controller and its model are shared by all requests, so the branch is
+   kept on the request itself (setRequestContext) rather than read back from
+   the model after awaits that let another request change it. */
+function efrScopeOf(req) {
+  return req.efrScope || {};
 }
 
 class RegistersController extends BaseController {
@@ -85,6 +86,10 @@ class RegistersController extends BaseController {
       req.session?.license ||
       BaseModel.license ||
       this.registerModel.licenseId;
+    req.efrScope = {
+      licenseId: this.registerModel.licenseId,
+      branchId: this.registerModel.branchId,
+    };
 
     this.registerModel.user = user;
     let branchName =
@@ -287,6 +292,7 @@ class RegistersController extends BaseController {
   async registerAdd(req, res) {
     try {
       await this.setRequestContext(req);
+      const efrScope = efrScopeOf(req);
       req.body.lock_device_id = getRequestDeviceId(req);
       const result = await this.service.registeraddInsert(req.body);
 
@@ -298,7 +304,7 @@ class RegistersController extends BaseController {
           entity_id: result.data,
           device_id: req.body.lock_device_id,
         });
-        await registerEfr(this, req, {
+        await registerEfr(efrScope, req, {
           type: 'opening',
           amount: req.body.opening_float,
           description: 'Opening balance',
@@ -335,6 +341,7 @@ class RegistersController extends BaseController {
   async registerInDetail(req, res) {
     try {
       await this.setRequestContext(req);
+      const efrScope = efrScopeOf(req);
       req.body.lock_device_id = getRequestDeviceId(req);
       const result = await this.service.registerInOutDetail(req.body);
 
@@ -363,14 +370,14 @@ class RegistersController extends BaseController {
           });
         }
         if (inAmt > 0) {
-          await registerEfr(this, req, {
+          await registerEfr(efrScope, req, {
             type: 'cash_in',
             amount: inAmt,
             description: (req.body.in_description || '').trim(),
           });
         }
         if (outAmt > 0) {
-          await registerEfr(this, req, {
+          await registerEfr(efrScope, req, {
             type: 'cash_out',
             amount: outAmt,
             description: (req.body.out_description || '').trim(),
@@ -386,14 +393,54 @@ class RegistersController extends BaseController {
     }
   }
 
+  /* The cash in/out entry a delete is about to remove, for its fiscal reversal. Never throws. */
+  async cashEntryOf(body) {
+    try {
+      const { ObjectId } = require('mongodb');
+      const index = Number(body?.index);
+      if (!ObjectId.isValid(String(body?.register_id)) || !Number.isInteger(index) || index < 0) {
+        return null;
+      }
+      const collection = await this.registerModel.getCollection('cashregister');
+      const register = await collection.findOne(
+        { _id: new ObjectId(String(body.register_id)) },
+        { projection: { cashInOutDetail: 1 } }
+      );
+      return (register?.cashInOutDetail || [])[index] || null;
+    } catch (error) {
+      return null;
+    }
+  }
+
   // Delete cash in/out entry
   async deleteCashInOut(req, res) {
     try {
       await this.setRequestContext(req);
+      const efrScope = efrScopeOf(req);
       req.body.lock_device_id = getRequestDeviceId(req);
+      const entry = await this.cashEntryOf(req.body);
       const result = await this.service.deleteCashInOut(req.body);
 
       if (result.status === true) {
+        // Already sent to the fiscal register as a pay-in/out: register the reversal.
+        if (entry) {
+          const cashIn = parseFloat(entry.cashin_amount) || 0;
+          const cashOut = parseFloat(entry.cashout_amount) || 0;
+          if (cashIn > 0) {
+            await registerEfr(efrScope, req, {
+              type: 'cash_out',
+              amount: cashIn,
+              description: 'Cash in deleted',
+            });
+          }
+          if (cashOut > 0) {
+            await registerEfr(efrScope, req, {
+              type: 'cash_in',
+              amount: cashOut,
+              description: 'Cash out deleted',
+            });
+          }
+        }
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 400, result.data);
@@ -408,6 +455,7 @@ class RegistersController extends BaseController {
   async registerClose(req, res) {
     try {
       await this.setRequestContext(req);
+      const efrScope = efrScopeOf(req);
       req.body.lock_device_id = getRequestDeviceId(req);
       req.body.request_user_role = req.user?.usertype || req.user?.role || '';
       const result = await this.service.registercloseUpdate(req.body);
@@ -426,7 +474,7 @@ class RegistersController extends BaseController {
             over_short: result.data?.over_short,
           },
         });
-        await registerEfr(this, req, { type: 'z' });
+        await registerEfr(efrScope, req, { type: 'z' });
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 404, result.data);

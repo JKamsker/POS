@@ -14695,6 +14695,11 @@ class SalesRepository {
    */
   async insertSaleWithFreshNumber(salesCollection, document, branchId, { attempts = 5 } = {}) {
     document.origin = require('../utils/sale-origin').stamp(document);
+    if (!document.origin_installation) {
+      document.origin_installation = await require('../utils/installation-tag').installationTag(
+        await BaseModel.getDb()
+      );
+    }
     if (document.license && branchId) {
       const settings = (await BaseModel.getDb()).collection('settings');
       document.wording_snapshot = await require('../services/document-wording-snapshot').capture(

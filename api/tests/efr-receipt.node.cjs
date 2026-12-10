@@ -471,3 +471,87 @@ test('cash movements, reports, login, zero receipt and reprint bodies', () => {
   assert.equal(dup.RFiscal, 'SIG');
   assert.equal(dup.T, original.Tra.ESR.T);
 });
+
+test('a refund mirrors the sale tax lines to the cent', () => {
+  const item = {
+    name: 'Thing',
+    item_quantity: 1,
+    item_price: 9.99,
+    tax: 20,
+    tax_type: 'inclusive',
+    total: 9.99,
+  };
+  const settings20 = { ...settings, taxGroups: { 20: 'A' } };
+  const sold = buildSaleTransaction(
+    sale({
+      items: [item],
+      charges: [],
+      multi_payment: {},
+      payment_mode: 'Cash',
+      sales_total: 9.99,
+      sales_round_off: 0,
+    }),
+    settings20
+  ).body.Tra.ESR;
+  const returned = buildReturnTransaction(
+    sale({ items: [item] }),
+    { returnValue: [{ ...item, total_amount: 9.99 }], itemsTotalAmount: 9.99, roundOff: 0 },
+    { fn: '1' },
+    settings20
+  ).Tra.ESR;
+  assert.equal(sold.TaxA[0].Net, '8.33');
+  assert.equal(returned.TaxA[0].Net, '-8.33');
+  assert.equal(returned.TaxA[0].TAmt, '-1.66');
+});
+
+test('a paid sale without a payment method is not an open balance', () => {
+  const esr = buildSaleTransaction(
+    sale({ multi_payment: {}, payment_mode: '', sales_round_off: 0, sales_total: 34.81 }),
+    { ...settings, defaultPaymentGroup: 'creditcard' }
+  ).body.Tra.ESR;
+  assert.deepEqual(
+    esr.PayA.map((row) => [row.PayG, row.Amt]),
+    [['creditcard', '34.81']]
+  );
+});
+
+test('void and reprint carry the acting operator when one is given', () => {
+  const be = countrySettings('BE', { operatorTins: { bob: '99' }, operatorSsns: { u2: '11' } });
+  const original = buildSaleTransaction(sale(), countrySettings('BE')).body;
+  const actor = { id: 'u2', name: 'Bob' };
+  const voided = buildVoidTransaction(original, { fn: '1' }, { actor, settings: be }).Tra.ESR;
+  assert.equal(voided.Opr, 'u2');
+  assert.equal(voided.OprN, 'Bob');
+  assert.equal(voided.OprTIN, '99');
+  assert.equal(voided.OprSSN, '11');
+  const dup = buildReprintTransaction(original, { fn: '1' }, { actor, settings: be }).Tra.ESR;
+  assert.equal(dup.OprTIN, '99');
+  assert.equal(dup.OprSSN, '11');
+  assert.equal(dup.Opr, 'u2');
+  const plain = buildVoidTransaction(original, { fn: '1' }, {}).Tra.ESR;
+  assert.equal(plain.Opr, original.Tra.ESR.Opr);
+  assert.equal(plain.OprTIN, original.Tra.ESR.OprTIN);
+});
+
+test('dates honour the settings time zone and survive an invalid one', () => {
+  const instant = new Date('2026-12-10T23:30:00Z');
+  assert.equal(efrDate(instant, 'Europe/Vienna'), '2026-12-11T00:30:00');
+  assert.equal(efrDate(instant, 'Asia/Kolkata'), '2026-12-11T05:00:00');
+  assert.equal(efrDate(instant, 'Not/AZone'), efrDate(instant));
+  const esr = buildSaleTransaction(sale(), countrySettings('DE', { timeZone: 'Europe/Vienna' }), {
+    now: instant,
+  }).body.Tra.ESR;
+  assert.equal(esr.D, '2026-12-11T00:30:00');
+});
+
+test('FR sends DO, a DE void carries D0, CZ has no asciiTerminal flag', () => {
+  assert.equal(buildSaleTransaction(sale(), countrySettings('FR')).body.Tra.ESR.DO, 'PAPER');
+  const de = buildSaleTransaction(sale(), countrySettings('DE'), { tid: '1' }).body;
+  const voided = buildVoidTransaction(
+    de,
+    { fn: '1' },
+    { country: 'DE', now: new Date(2026, 11, 11, 8, 0, 0) }
+  ).Tra.ESR;
+  assert.equal(voided.D0, '2026-12-11T08:00:00');
+  assert.equal(countryProfile('CZ').asciiTerminal, undefined);
+});

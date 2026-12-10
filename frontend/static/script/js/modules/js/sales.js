@@ -4605,9 +4605,9 @@ PosnicPro.sales.addSale = {
                     /* Where a fiscal printer is in use (IT, PL, SK, LT, HU) the EFR has
                        already printed the fiscal receipt; a second one from Posnic
                        would be a receipt the law does not know. */
-                    var efrPrinted = response.data.efr && response.data.efr.fiscal_printer === true;
+                    var efrPrinted = PosnicPro.efrSettings && PosnicPro.efrSettings.printedFiscally(response.data.efr);
+                    if (PosnicPro.efrSettings) { PosnicPro.efrSettings.markFirstPrint(response.data.sales_id); }
                     if (!efrPrinted && PosnicPro.sales.saleProcess !== 'KOT' && (PosnicPro.sales.parkedMenu.printEnabled(response.data.print) || askPrint)) {
-                        if (PosnicPro.efrSettings) { PosnicPro.efrSettings._firstPrint = String(response.data.sales_id); }
                         PosnicPro.sales.view.printSale(response.data.sales_id, 'sale');
                     }
                     if (isKotNewSale && PosnicPro.kotPrint) PosnicPro.kotPrint.afterSave(response.data.sales_id);
@@ -5303,9 +5303,11 @@ PosnicPro.sales.editSale = {
 
                     // Auto-print on KOT settlement when printall setting is enabled
                     if (isKotOrderEditFlow && PosnicPro.kotPrint) PosnicPro.kotPrint.afterSave(saleId);
+                    if (saleId && PosnicPro.efrSettings) { PosnicPro.efrSettings.markFirstPrint(saleId); }
                     if ((isKotPaymentOnlyFlow || completingParkedSale) &&
                         response &&
                         typeof response.data === 'object' &&
+                        !(PosnicPro.efrSettings && PosnicPro.efrSettings.printedFiscally(response.data.efr)) &&
                         PosnicPro.sales.parkedMenu.printEnabled(response.data.print) &&
                         saleId) {
                         PosnicPro.sales.view.printSale(saleId, 'sale');

@@ -131,16 +131,13 @@ test('Fis.FN is kept as deviceFn next to ESR.FN', () => {
   assert.equal(only.deviceFn, 'D2');
 });
 
-test('a malformed Fis.Tag is an invalid answer: UNKNOWN, never a rejection', async () => {
+test('a malformed Fis.Tag is dropped: the answer stays OK, never a rejection', async () => {
   for (const Tag of [[null], [1], null]) {
     const payload = { TraC: { Result: { RC: 'OK' }, Fis: { Tag } } };
     const client = createEfrClient({}, { transport: async () => reply(200, payload) });
     const result = await client.register({});
-    if (Tag === null) {
-      assert.equal(result.rc, RC.OK);
-    } else {
-      assert.equal(result.rc, RC.UNKNOWN);
-    }
+    assert.equal(result.rc, RC.OK);
+    assert.equal(result.fis.tags.length, 0);
   }
   assert.equal(parseTraC({ Result: { RC: 'OK' }, Fis: { Tag: { Name: 'a' } } }).fis.tags.length, 1);
   assert.equal(
@@ -177,4 +174,21 @@ test('parseTraC accepts the unwrapped form and rejects garbage', () => {
   assert.equal(parseTraC({ Result: { RC: 'OK' } }).rc, RC.OK);
   assert.equal(parseTraC({ hello: 1 }), null);
   assert.equal(parseTraC(null), null);
+});
+
+test('object warnings are readable and a bad Fis tag does not discard the answer', () => {
+  const parsed = parseTraC({
+    TraC: {
+      Result: { RC: 'OK', Warning: [{ Message: 'low paper' }, { Code: 7 }] },
+      Fis: { Tag: [null, { Name: 'a', Label: 'A', Value: '1' }, 'x'] },
+    },
+  });
+  assert.equal(parsed.rc, RC.OK);
+  assert.deepEqual(parsed.warnings, ['low paper', '{"Code":7}']);
+  assert.equal(parsed.fis.tags.length, 1);
+});
+
+test('state() never echoes the raw /state payload', async () => {
+  const client = createEfrClient({}, { transport: async () => reply(200, { secret: 'x' }) });
+  assert.deepEqual(await client.state(), { reachable: true, status: 200 });
 });

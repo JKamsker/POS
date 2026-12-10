@@ -5753,5 +5753,15 @@
   "lang_efr_waiting": "bon(nen) wachtend",
   "lang_efr_x_report": "X-rapport",
   "lang_efr_z_confirm": "Hiermee wordt de fiscale dag in de EFR afgesloten. Doorgaan?",
-  "lang_efr_z_report": "Z-rapport (dag afsluiten)"
+  "lang_efr_z_report": "Z-rapport (dag afsluiten)",
+  "lang_efr_save_failed": "De EFR-instellingen konden niet worden opgeslagen.",
+  "lang_efr_retry_failed": "Opnieuw verzenden naar het EFR is mislukt.",
+  "lang_efr_retry_sent": "verzonden",
+  "lang_efr_retry_rejected": "geweigerd",
+  "lang_efr_retry_pending": "wachten nog",
+  "lang_rd_fiscal_no": "Fiscaal nr.",
+  "lang_rd_fiscal_pending": "Fiscale registratie in behandeling",
+  "lang_rd_fiscal_qr_code": "Fiscale QR-code",
+  "lang_rd_not_fiscal_receipt": "Geen fiscale bon - de fiscale bon is afgedrukt door de fiscale printer",
+  "lang_rd_not_fiscally_registered": "Niet fiscaal geregistreerd"
 }

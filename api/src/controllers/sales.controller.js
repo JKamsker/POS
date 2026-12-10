@@ -1033,7 +1033,9 @@ class SalesController extends BaseController {
       // corrected receipt the same way (void + re-register when it changed).
       if (payload.paid_bill_correction) {
         try {
-          const efr = await require('../services/efr-fiscalization').afterSaleSaved(id, context);
+          const efr = await require('../services/efr-fiscalization').afterSaleSaved(id, context, {
+            actor: { id: req.user?._id, name: req.user?.username || req.user?.name },
+          });
           if (efr && result.data && typeof result.data === 'object') {
             result.data.efr = efr;
           }
@@ -1366,8 +1368,9 @@ class SalesController extends BaseController {
       // The fiscal void is written before the sale goes, so a stop in between cannot lose it.
       const efrFiscal = require('../services/efr-fiscalization');
       const efrContext = { licenseId: BaseModel.license, branchId: BaseModel.currentBranch };
+      const efrActor = { actor: { id: req.user?._id, name: req.user?.username || req.user?.name } };
       const efrHeld = await efrFiscal.quietly('void before sale delete', () =>
-        efrFiscal.beforeSalesDeleted(deletedSales.filter(Boolean), efrContext)
+        efrFiscal.beforeSalesDeleted(deletedSales.filter(Boolean), efrContext, efrActor)
       );
       let result;
       try {
@@ -1398,7 +1401,7 @@ class SalesController extends BaseController {
       if (result.status === true) {
         // A deleted sale that reached the fiscal register is voided there.
         await efrFiscal.quietly('void after sale delete', () =>
-          efrFiscal.afterSalesDeleted(deletedSales.filter(Boolean), efrContext)
+          efrFiscal.afterSalesDeleted(deletedSales.filter(Boolean), efrContext, efrActor)
         );
         await Promise.all(
           validIds.map((id, index) =>
@@ -6114,7 +6117,8 @@ class SalesController extends BaseController {
           'return after refund',
           () =>
             require('../services/efr-fiscalization').afterSaleReturned(
-              data.id || data.sale_id || data.sales_document_id || data.sales_id,
+              // The same id the return itself used (sale.repository returnSalesOrder).
+              data.sales_id || data.id || data.sale_id || data.sales_document_id,
               { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
             )
         );
@@ -8697,8 +8701,9 @@ class SalesController extends BaseController {
       // The fiscal void is written before the sale goes, as in delete().
       const efrFiscal = require('../services/efr-fiscalization');
       const efrContext = { licenseId: BaseModel.license, branchId: BaseModel.currentBranch };
+      const efrActor = { actor: { id: req.user?._id, name: req.user?.username || req.user?.name } };
       const efrHeld = await efrFiscal.quietly('void before sale cancel', () =>
-        efrFiscal.beforeSalesDeleted([sale], efrContext)
+        efrFiscal.beforeSalesDeleted([sale], efrContext, efrActor)
       );
 
       // Use the delete service which handles stock reversal and wallet updates
@@ -8714,7 +8719,7 @@ class SalesController extends BaseController {
 
       if (result && result.status === true) {
         await efrFiscal.quietly('void after sale cancel', () =>
-          efrFiscal.afterSalesDeleted([sale], efrContext)
+          efrFiscal.afterSalesDeleted([sale], efrContext, efrActor)
         );
         await writeSaleAudit(req, 'cancel', sale.sales_id || saleId, 'Sale cancelled', {
           sales_id: sale.sales_id || '',

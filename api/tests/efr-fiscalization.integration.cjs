@@ -53,6 +53,9 @@ before(async () => {
           TraC: { Result: { RC: 'BAD', UserMessage: 'invalid transaction data' } },
         });
       }
+      if (efrState.mode === 'tras_lost' && body && body.TraS) {
+        return res.destroy();
+      }
       if (body && body.TraS) {
         efrState.tid = (efrState.tid || 100) + 1;
         return send(200, {
@@ -329,6 +332,8 @@ test('the sweep registers finished sales saved by paths that did not call the EF
   const context = newScope();
   const scope = await enable(context);
   const before = await insertSale(context, {
+    // Written an hour before the switch, whatever its business date says.
+    _id: new ObjectId(ObjectId.generate(Math.floor(Date.now() / 1000) - 3600)),
     updated_date: new Date(0),
     created_date: new Date(0),
   });
@@ -786,4 +791,261 @@ test('fiscal-printer countries wait as long as the printer may take', async () =
   } finally {
     efrState.mode = 'ok';
   }
+});
+
+/* -------------------------------------------- several tills in one branch */
+
+const { installationTag } = require('../src/utils/installation-tag');
+
+test('a sale made on another till is neither swept nor registered here', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const foreign = await insertSale(context, { origin_installation: 'OTHR' });
+  assert.equal(await efr.afterSaleSaved(String(foreign._id), context, { db }), null);
+  await efr.retry(db, scope);
+  assert.equal(registers().length, 0);
+  const stored = await db.collection('sales').findOne({ _id: foreign._id });
+  assert.equal(stored.efr, undefined, 'the till that made it registers it');
+
+  // Stamped with this installation's own code, it is registered.
+  const own = await insertSale(context, {
+    sales_id: 'INV-2',
+    origin_installation: await installationTag(db),
+  });
+  assert.equal((await efr.afterSaleSaved(String(own._id), context, { db })).status, 'registered');
+});
+
+test('the fiscal outcome moves updated_date, so sales sync carries it', async () => {
+  const context = newScope();
+  await enable(context);
+  const sale = await insertSale(context, { updated_date: new Date(Date.now() - 60 * 60 * 1000) });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.equal(stored.efr.status, 'registered');
+  assert.ok(stored.updated_date.getTime() > sale.updated_date.getTime() + 30 * 60 * 1000);
+});
+
+test('an edit on another till is marked on the sale; the till that made it corrects it', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const sale = await insertSale(context, { origin_installation: await installationTag(db) });
+  const first = await efr.afterSaleSaved(String(sale._id), context, { db });
+  assert.equal(first.status, 'registered');
+
+  // Another till (other installation code) edits it; there it is only marked.
+  const otherDb = client.db(`efr-other-${new ObjectId().toHexString()}`);
+  const copy = await db.collection('sales').findOne({ _id: sale._id });
+  copy.items[0].item_price = 4;
+  copy.items[0].total = 4;
+  copy.sales_total = 4;
+  await otherDb.collection('sales').insertOne(copy);
+  const marked = await efr.afterSaleSaved(String(sale._id), context, { db: otherDb });
+  assert.equal(marked.dirty, 'edit');
+  assert.equal(registers().length, 1, 'the other till sends nothing');
+
+  // Sync brings the edited sale back; the origin's sweep voids and re-registers.
+  const synced = await otherDb.collection('sales').findOne({ _id: sale._id });
+  await db.collection('sales').replaceOne({ _id: sale._id }, synced);
+  efrState.calls = [];
+  await efr.retry(db, scope);
+  const sent = registers().map((call) => call.body.Tra.ESR);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].Void, '1');
+  assert.equal(sent[1].T, '4.00');
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.equal(stored.efr.status, 'registered');
+  assert.equal(stored.efr.dirty, undefined);
+  assert.notEqual(stored.efr.fn, first.fn);
+});
+
+test('a return made on another till is registered by the till that made the sale', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const sale = await insertSale(context);
+  const registered = await efr.afterSaleSaved(String(sale._id), context, { db });
+  const entry = {
+    returnObjId: new ObjectId(),
+    returnId: 'RFS9',
+    returnValue: [
+      { item_name: 'Tea', item_quantity: 1, item_price: 3.5, tax: 10, total_amount: 3.5 },
+    ],
+    itemsTotalAmount: 3.5,
+    roundOff: 0,
+  };
+  const otherDb = client.db(`efr-other-${new ObjectId().toHexString()}`);
+  const copy = await db.collection('sales').findOne({ _id: sale._id });
+  copy.origin_installation = await installationTag(db);
+  copy.items_return = [{ returnArray: entry }];
+  await otherDb.collection('sales').insertOne(copy);
+  assert.equal(await efr.afterSaleReturned(String(sale._id), context, { db: otherDb }), null);
+  await db
+    .collection('sales')
+    .replaceOne({ _id: sale._id }, await otherDb.collection('sales').findOne({ _id: sale._id }));
+
+  efrState.calls = [];
+  await efr.retry(db, scope);
+  const sent = registers().map((call) => call.body.Tra.ESR);
+  assert.equal(sent.length, 1, 'only the return, not a correction');
+  assert.equal(sent[0].RFN, registered.fn);
+  assert.equal(sent[0].T, '-3.50');
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.equal(stored.efr.dirty, undefined);
+  assert.equal(stored.efr_returns[String(entry.returnObjId)].status, 'registered');
+});
+
+test('a sale of this till deleted on another till is voided here from its Recycle Bin copy', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const sale = await insertSale(context, { origin_installation: await installationTag(db) });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const gone = await db.collection('sales').findOne({ _id: sale._id });
+  await db.collection('sales').deleteOne({ _id: sale._id });
+  await db.collection('recycle_bin').insertOne({
+    ...gone,
+    document_name: 'sales',
+    document_backup_date: new Date(),
+    updated_date: new Date(),
+  });
+  efrState.calls = [];
+  await efr.retry(db, scope);
+  assert.equal(registers().length, 1);
+  assert.equal(registers()[0].body.Tra.ESR.Void, '1');
+  efrState.calls = [];
+  await efr.retry(db, scope);
+  assert.equal(registers().length, 0, 'voided once');
+});
+
+/* ------------------------------------------------------ journal fixes */
+
+test('the sweep finds a sale written after the switch even when its business date is older', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const backdated = await insertSale(context, {
+    updated_date: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+    created_date: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+  });
+  efrState.mode = 'down';
+  await efr.retry(db, scope);
+  const waiting = await db.collection('sales').findOne({ _id: backdated._id });
+  assert.equal(waiting.efr.status, 'pending', 'marked pending as soon as it is queued');
+  efrState.mode = 'ok';
+  await efr.retry(db, scope);
+  const stored = await db.collection('sales').findOne({ _id: backdated._id });
+  assert.equal(stored.efr.status, 'registered');
+});
+
+test('a correction that did not finish is picked up again by the sweep', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const sale = await insertSale(context);
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  // What a save that died between the dirty mark and the journal leaves behind.
+  await db
+    .collection('sales')
+    .updateOne(
+      { _id: sale._id },
+      { $set: { 'efr.dirty': 'edit', 'items.0.item_price': 5, 'items.0.total': 5, sales_total: 5 } }
+    );
+  efrState.calls = [];
+  await efr.retry(db, scope);
+  const sent = registers().map((call) => call.body.Tra.ESR);
+  assert.deepEqual(
+    sent.map((esr) => (esr.Void ? 'void' : esr.T)),
+    ['void', '5.00']
+  );
+});
+
+test('DE: a lost TraS answer is resent with /restart, not started again', async () => {
+  const context = newScope();
+  const scope = await enable(context, { country: 'DE' });
+  const sale = await insertSale(context);
+  efrState.mode = 'tras_lost';
+  const pending = await efr.afterSaleSaved(String(sale._id), context, { db });
+  assert.equal(pending.status, 'pending');
+  efrState.mode = 'ok';
+  efrState.calls = [];
+  await efr.retry(db, scope);
+  assert.equal(efrState.calls[0].path, '/restart');
+  assert.ok(efrState.calls[0].body.TraS);
+  assert.equal(registers().filter((call) => call.body.TraS).length, 1);
+});
+
+test('DE: deleting an order that was started but never paid closes its TSE transaction', async () => {
+  const context = newScope();
+  await enable(context, { country: 'DE' });
+  const order = await insertSale(context, { sale_process: 'KOT', payment_status: 'Unpaid' });
+  await efr.afterSaleSaved(String(order._id), context, { db });
+  const tid = String(efrState.tid);
+  efrState.calls = [];
+  await efr.beforeSalesDeleted([order], context, { db });
+  await efr.afterSalesDeleted([order], context, { db });
+  assert.equal(registers().length, 1, 'no new TraS: the order has its TID');
+  const closing = registers()[0].body.Tra.ESR;
+  assert.equal(closing.TID, tid);
+  assert.equal(closing.PosA, undefined);
+});
+
+test('voids and reprints are sent under the acting user; times in the branch time zone', async () => {
+  const context = newScope();
+  await enable(context, { country: 'FR' });
+  await db.collection('branches').insertOne({
+    _id: new ObjectId(context.branchId),
+    time_zone: 'Pacific/Kiritimati',
+  });
+  const sale = await insertSale(context);
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const hour = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Pacific/Kiritimati',
+    hour: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date());
+  assert.equal(registers()[0].body.Tra.ESR.D.slice(11, 13), hour);
+
+  efrState.calls = [];
+  await efr.reprint(String(sale._id), context, { id: 'u9', name: 'Cleo' }, { db });
+  await efr.reprint(String(sale._id), context, { id: 'u9', name: 'Cleo' }, { db });
+  assert.equal(registers().length, 1, 'a second print within seconds is the same duplicate');
+
+  efrState.calls = [];
+  await efr.afterSalesDeleted([sale], context, { db, actor: { id: 'u7', name: 'Dora' } });
+  const voided = registers()[0].body.Tra.ESR;
+  assert.equal(voided.Void, '1');
+  assert.equal(voided.OprN, 'Dora');
+});
+
+test('HU: a pay-in/out reason is used only when it is a valid code for the direction', async () => {
+  const context = newScope();
+  await enable(context, { country: 'HU' });
+  const reasons = [];
+  for (const [type, reason] of [
+    ['cash_in', '05'],
+    ['cash_in', 'Float top-up'],
+    ['cash_out', '05'],
+    ['cash_out', '33'],
+  ]) {
+    efrState.calls = [];
+    await efr.recordEvent(context, { type, amount: 10, reason, actor: { name: 'Anna' } }, { db });
+    reasons.push(registers().pop().body.Tra.ESR.Rsn);
+  }
+  assert.deepEqual(reasons, ['05', '08', '41', '33']);
+});
+
+test('deleting waits only for its budget while the EFR is slow', async () => {
+  const context = newScope();
+  await enable(context);
+  const sale = await insertSale(context);
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  efrState.mode = 'slow';
+  const started = Date.now();
+  const outcome = await efr.afterSalesDeleted([sale], context, { db, budgetMs: 50 });
+  assert.deepEqual(outcome, []);
+  assert.ok(Date.now() - started < 250);
+  await pause(400);
+});
+
+test('the status page reports reachability, never the EFR /state body', async () => {
+  const context = newScope();
+  const scope = await enable(context);
+  const status = await efr.status(db, scope);
+  assert.deepEqual(Object.keys(status.efr).sort(), ['reachable', 'status']);
 });

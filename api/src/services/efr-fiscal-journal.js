@@ -63,6 +63,7 @@ const { countryProfile } = require('./efr-countries');
 
 const COLLECTION = 'efr_journal';
 const HOLD_MS = 2 * 60 * 1000;
+const REPRINT_DEDUPE_MS = 5 * 1000;
 
 const STATE = Object.freeze({
   PENDING: 'pending',
@@ -133,7 +134,7 @@ function needsStart(settings, kind) {
   return countryProfile(settings.country).startTransaction && STARTED_KINDS.includes(kind);
 }
 
-async function queueVoidOf(db, scope, registration, reason, settings, held = null) {
+async function queueVoidOf(db, scope, registration, reason, settings, held = null, actor = null) {
   const row = await insertRow(db, scope, {
     kind: 'void',
     sale_id: registration.sale_id,
@@ -141,6 +142,9 @@ async function queueVoidOf(db, scope, registration, reason, settings, held = nul
     depends_on: registration._id,
     reason: reason || '',
     country: settings.country || '',
+    // Who cancels it and with which settings: the void is built at send time.
+    actor: actor || null,
+    settings,
     needs_start: needsStart(settings, 'void'),
     ...(held ? { held, held_at: new Date() } : {}),
   });
@@ -187,7 +191,7 @@ function isSettlement(registered, next) {
  *
  * @returns {Promise<object>} the journal row standing for this sale
  */
-async function queueSale(db, scope, sale, settings, { now = new Date() } = {}) {
+async function queueSale(db, scope, sale, settings, { now = new Date(), actor = null } = {}) {
   const saleId = String(sale._id);
   let built;
   try {
@@ -220,10 +224,15 @@ async function queueSale(db, scope, sale, settings, { now = new Date() } = {}) {
   // A correction: the void is held until the replacement exists, and the
   // replacement waits for the void (and is refused if the void is refused).
   row._id = new ObjectId().toHexString();
-  const voided = await queueVoidOf(db, scope, current, 'Sale corrected', settings, {
-    reason: 'correction',
-    replacement_id: row._id,
-  });
+  const voided = await queueVoidOf(
+    db,
+    scope,
+    current,
+    'Sale corrected',
+    settings,
+    { reason: 'correction', replacement_id: row._id },
+    actor
+  );
   row.depends_on = voided._id;
   let inserted;
   try {
@@ -300,7 +309,7 @@ async function queueVoid(
   db,
   scope,
   saleId,
-  { reason = 'Sale deleted', settings = {}, hold = false } = {}
+  { reason = 'Sale deleted', settings = {}, hold = false, actor = null } = {}
 ) {
   const waiting = await collection(db).findOne({
     ...scopeFilter(scope),
@@ -314,9 +323,43 @@ async function queueVoid(
   }
   const current = await activeRegistration(db, scope, saleId);
   if (!current) {
+    // DE: an order that was started but never paid still has an open TSE transaction.
+    return queueAbort(db, scope, saleId, settings, actor);
+  }
+  return queueVoidOf(
+    db,
+    scope,
+    current,
+    reason,
+    settings,
+    hold ? { reason: 'deletion' } : null,
+    actor
+  );
+}
+
+/*
+ * DE: close the TSE transaction of an order that is deleted or cancelled
+ * before it was paid. The efsta docs describe no dedicated abort; the
+ * transaction is closed with its TID by an empty receipt (no lines, no
+ * payments), which the TSE records as a finished transaction without
+ * turnover. Nothing to do when no start is open.
+ */
+async function queueAbort(db, scope, saleId, settings, actor) {
+  const start = await openStart(db, scope, saleId);
+  if (!start) {
     return null;
   }
-  return queueVoidOf(db, scope, current, reason, settings, hold ? { reason: 'deletion' } : null);
+  await collection(db).updateOne({ _id: start._id }, { $set: { used_by: 'abort' } });
+  return insertRow(db, scope, {
+    kind: 'event',
+    label: 'abort',
+    sale_id: String(saleId),
+    sale_number: start.sale_number,
+    operator: '',
+    body: receipt.buildNullReceipt(actor || {}, settings),
+    start_id: start._id,
+    needs_start: true,
+  });
 }
 
 /**
@@ -362,13 +405,48 @@ async function queueReturn(db, scope, sale, entry, settings) {
   });
 }
 
+/* DE: the empty closing of a TSE transaction whose own Tra the EFR refused. */
+async function queueAbortOf(db, scope, row, body) {
+  const esr = body?.Tra?.ESR || {};
+  const head = {};
+  for (const key of ['D', 'TL', 'TT', 'TaxId', 'Test', 'Opr', 'OprN']) {
+    if (esr[key] !== undefined) {
+      head[key] = esr[key];
+    }
+  }
+  return insertRow(db, scope, {
+    kind: 'event',
+    label: 'abort',
+    sale_id: row.sale_id || '',
+    sale_number: row.sale_number || '',
+    operator: '',
+    body: { Tra: { ESR: { ...head, TID: row.tid } } },
+    tid: row.tid,
+    needs_start: true,
+  });
+}
+
 /** Queue a registered duplicate of a sale's receipt. */
-async function queueReprint(db, scope, saleId, { actor, reason = 'Reprint' } = {}) {
+async function queueReprint(db, scope, saleId, { actor, reason = 'Reprint', settings = {} } = {}) {
   const current = await activeRegistration(db, scope, saleId);
   if (!current) {
     return null;
   }
+  // A double click or a second print of the same receipt is one duplicate, not two.
+  const recentCopy = await collection(db).findOne(
+    {
+      ...scopeFilter(scope),
+      kind: 'reprint',
+      sale_id: String(saleId),
+      created_at: { $gte: new Date(Date.now() - REPRINT_DEDUPE_MS) },
+    },
+    { sort: { order: -1 } }
+  );
+  if (recentCopy) {
+    return recentCopy;
+  }
   return insertRow(db, scope, {
+    settings,
     kind: 'reprint',
     sale_id: String(saleId),
     sale_number: current.sale_number,
@@ -501,6 +579,8 @@ async function resolveBody(db, row, now) {
       now: now(),
       reason: row.reason,
       country: row.country,
+      actor: row.actor || undefined,
+      settings: row.settings || {},
     });
   } else if (row.kind === 'return') {
     body = receipt.buildReturnTransaction(
@@ -514,7 +594,8 @@ async function resolveBody(db, row, now) {
     body = receipt.buildReprintTransaction(original.body, reference, {
       now: now(),
       reason: row.reason,
-      actor: row.actor,
+      actor: row.actor || undefined,
+      settings: row.settings || {},
     });
   }
   // Stored before sending, so a retry resends the very same transaction.
@@ -541,17 +622,31 @@ async function ensureTid(db, row, body, client) {
       return { stop: true };
     }
   }
-  const esr = body?.Tra?.ESR || {};
-  const head = {};
-  for (const key of ['D', 'TL', 'TT', 'TaxId', 'Test', 'Opr', 'OprN']) {
-    if (esr[key] !== undefined) {
-      head[key] = esr[key];
+  /* The start is stored and counted before it is sent, like any row: when its
+     answer is lost, the resend is a /restart of the same TraS (the EFR answers
+     with the TID it already gave) instead of a second open transaction. */
+  let startBody = row.start_body;
+  if (!startBody) {
+    const esr = body?.Tra?.ESR || {};
+    const head = {};
+    for (const key of ['D', 'TL', 'TT', 'TaxId', 'Test', 'Opr', 'OprN']) {
+      if (esr[key] !== undefined) {
+        head[key] = esr[key];
+      }
     }
+    if (esr.D0) {
+      head.D = esr.D0;
+    }
+    startBody = { TraS: { ESR: head } };
   }
-  if (esr.D0) {
-    head.D = esr.D0;
-  }
-  const started = await client.register({ TraS: { ESR: head } });
+  const resend = (row.start_attempts || 0) > 0;
+  await collection(db).updateOne(
+    { _id: row._id },
+    { $set: { start_body: startBody }, $inc: { start_attempts: 1 } }
+  );
+  row.start_body = startBody;
+  row.start_attempts = (row.start_attempts || 0) + 1;
+  const started = resend ? await client.restart(startBody) : await client.register(startBody);
   if (started.rc !== RC.OK || !started.fis?.tid) {
     return { stop: true, result: started };
   }
@@ -631,6 +726,10 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
     }
     if (result.rc === RC.BAD) {
       touched.push(await settle(db, sent, { state: STATE.REJECTED, result, attempts }));
+      if (row.tid && STARTED_KINDS.includes(row.kind)) {
+        // DE: the refused Tra did not close its TSE transaction; close it empty.
+        await queueAbortOf(db, scope, row, body);
+      }
       if (row.kind === 'void') {
         // The registration was not cancelled: it stands, and can be voided again.
         await collection(db).updateOne(
@@ -712,4 +811,5 @@ module.exports = {
   pendingCount,
   recent,
   activeRegistration,
+  openStart,
 };

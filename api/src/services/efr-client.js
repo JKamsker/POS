@@ -77,6 +77,21 @@ function text(value) {
   return String(value);
 }
 
+function warningText(value) {
+  if (value && typeof value === 'object') {
+    const message = value.Message || value.Text || value.UserMessage;
+    if (message) {
+      return String(message);
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '';
+    }
+  }
+  return text(value);
+}
+
 /*
  * The parts of a TraC Posnic keeps. Fis is country specific: everything the
  * receipt must show is in Fis.Code (print as QR code) and Fis.Tag (print each
@@ -102,10 +117,9 @@ function readTraC(payload) {
   const esr = trac.ESR && typeof trac.ESR === 'object' ? trac.ESR : {};
   const fis = trac.Fis && typeof trac.Fis === 'object' ? trac.Fis : null;
   const rawTags = asArray(fis?.Tag);
-  if (rawTags.some((tag) => !tag || typeof tag !== 'object')) {
-    return null;
-  }
-  const warnings = asArray(result.Warning).map(text);
+  // A malformed tag is dropped; the answer itself stays valid.
+  const tags = rawTags.filter((tag) => tag && typeof tag === 'object');
+  const warnings = asArray(result.Warning).map(warningText);
   if (typeof result.Warning === 'string') {
     warnings.splice(0, warnings.length, result.Warning);
   }
@@ -126,7 +140,7 @@ function readTraC(payload) {
           tid: text(fis.TID),
           startDate: text(fis.StartD),
           code: text(fis.Code),
-          tags: rawTags.map((tag) => ({
+          tags: tags.map((tag) => ({
             name: text(tag.Name),
             label: text(tag.Label),
             value: text(tag.Value),
@@ -222,7 +236,7 @@ function createEfrClient(config = {}, { transport = globalThis.fetch } = {}) {
     async state() {
       try {
         const answer = await call('GET', '/state');
-        return { reachable: answer.status === 200, status: answer.status, state: answer.payload };
+        return { reachable: answer.status === 200, status: answer.status };
       } catch (error) {
         return {
           reachable: false,

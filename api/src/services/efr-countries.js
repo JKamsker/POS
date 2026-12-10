@@ -24,7 +24,7 @@
  *   discountCode   Mod.Cat (BE)
  *   documentType   ESR.DT on sales (FR: "ticket")
  *   operationType  ESR.FR_OperationType Vente / Remboursement (FR)
- *   documentOutput ESR.DO ticket medium (BE)
+ *   documentOutput ESR.DO ticket medium (BE, FR)
  *   quantityUnits  allowed Pos.QtyU values, others become the first (BE)
  *   positionReference  Pos.RFN on return lines (IT, SK)
  *   returnReason / voidReason  ESR.Rsn values (FR, HU, NO, PT need one)
@@ -35,7 +35,6 @@
  *   operatorLogin  NFS=LOGIN/LOGOUT before the operator may sell (BE)
  *   reprint        a reprint must be registered as NFS=DUP (FR, SE; SE allows
  *                  only one copy)
- *   asciiTerminal  TT/TN in plain ASCII only (CZ)
  */
 
 const BASE = Object.freeze({
@@ -59,7 +58,6 @@ const BASE = Object.freeze({
   openingBalance: false,
   operatorLogin: false,
   reprint: false,
-  asciiTerminal: false,
   timeoutMs: 10000,
 });
 
@@ -81,7 +79,7 @@ const COUNTRIES = Object.freeze({
     quantityUnits: ['pc', 'kg', 'm', 'l', 'h'],
     operatorLogin: true,
   }),
-  CZ: profile('Czechia (eTrzby 2.0)', { asciiTerminal: true }),
+  CZ: profile('Czechia (eTrzby 2.0)', {}),
   DE: profile('Germany (KassenSichV / TSE)', {
     transactionPoint: true,
     startTransaction: true,
@@ -92,6 +90,7 @@ const COUNTRIES = Object.freeze({
   ES: profile('Spain (VERI*FACTU / TicketBAI)', {}),
   FR: profile('France (NF525)', {
     documentType: 'ticket',
+    documentOutput: 'PAPER',
     operationType: true,
     returnReason: 'Retour client',
     voidReason: 'Annulation',

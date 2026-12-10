@@ -1006,7 +1006,7 @@ PosnicPro.sales.view = {
                 var data = response.data;
                 PosnicPro.record_id = id;
                 // A receipt printed again is a registered duplicate in FR and SE (efsta EFR).
-                if (name === 'sale' && PosnicPro.efrSettings) { PosnicPro.efrSettings.afterPrint(id, data); }
+                if (name === 'sale' && !isKotHistoryPrint && PosnicPro.efrSettings) { PosnicPro.efrSettings.afterPrint(id, data); }
                 // The designer renders directly from sale data. Legacy templates
                 // and their barcode canvas may not exist on a fresh offline till.
                 if (name === 'sale' && PosnicPro.receiptDesigner && !/Return/.test(data.sale_process || '')) {

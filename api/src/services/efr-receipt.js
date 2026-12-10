@@ -120,10 +120,45 @@ function clean(value, max = 120) {
   return out.trim().slice(0, max);
 }
 
-/* Local wall-clock time with seconds, the format the EFR expects in ESR.D. */
-function efrDate(value) {
+/* Wall-clock parts in an IANA zone; null when no zone or an invalid one. */
+function zonedParts(time, timeZone) {
+  if (!timeZone || typeof timeZone !== 'string') {
+    return null;
+  }
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const parts = {};
+    for (const part of formatter.formatToParts(time)) {
+      parts[part.type] = part.value;
+    }
+    return parts;
+  } catch {
+    return null;
+  }
+}
+
+/*
+ * Wall-clock time with seconds, the format the EFR expects in ESR.D. With a
+ * valid IANA `timeZone` it is the time in that zone (the branch's), else the
+ * server's local time.
+ */
+function efrDate(value, timeZone) {
   const d = value instanceof Date ? value : new Date(value || Date.now());
   const time = Number.isNaN(d.getTime()) ? new Date() : d;
+  const zoned = zonedParts(time, timeZone);
+  if (zoned) {
+    const hour = zoned.hour === '24' ? '00' : zoned.hour;
+    return `${zoned.year}-${zoned.month}-${zoned.day}T${hour}:${zoned.minute}:${zoned.second}`;
+  }
   const pad = (n) => String(n).padStart(2, '0');
   return (
     `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())}` +
@@ -327,7 +362,7 @@ function allowedUnit(unit, allowed) {
 function header(settings, actor, { now = new Date() } = {}) {
   const profile = countryProfile(settings.country);
   const esr = {
-    D: efrDate(now),
+    D: efrDate(now, settings.timeZone),
     TL: clean(settings.tl, 40) || '1',
     TT: clean(settings.tt, 40) || '1',
   };
@@ -358,6 +393,24 @@ function header(settings, actor, { now = new Date() } = {}) {
     }
   }
   return esr;
+}
+
+const OPERATOR_KEYS = ['Opr', 'OprN', 'OprTIN', 'OprSSN'];
+
+function hasActor(actor) {
+  return Boolean(actor && (actor.id || actor.name));
+}
+
+/* The operator fields of the acting user, built like a sale's. */
+function actorFields(settings, actor, now) {
+  const head = header(settings, actor, { now });
+  const out = {};
+  for (const key of OPERATOR_KEYS) {
+    if (head[key] !== undefined) {
+      out[key] = head[key];
+    }
+  }
+  return out;
 }
 
 function saleActor(sale) {
@@ -449,7 +502,9 @@ function taxLines(groups, adjustmentMinor, digits) {
   );
   return groupEntries.map(([group, entry], index) => {
     const grossMinor = entry.grossMinor + shares[index];
-    const netMinor = Math.round(grossMinor / (1 + entry.rate / 100));
+    // Half away from zero, so a refund mirrors its sale to the cent.
+    const netMinor =
+      Math.sign(grossMinor) * Math.round(Math.abs(grossMinor) / (1 + entry.rate / 100));
     return {
       _: 'Tax',
       TaxG: group,
@@ -517,7 +572,8 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' 
     groups.set(group, entry);
   };
   const ordered = orderTime(sale);
-  const context = { registeredAt: ordered ? efrDate(ordered) : efrDate(now) };
+  const zone = settings.timeZone;
+  const context = { registeredAt: efrDate(ordered || now, zone) };
 
   let position = 0;
   let linesMinor = 0;
@@ -617,11 +673,12 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' 
     } else if (status === 'partial' || [true, 'true'].includes(sale.partial_check)) {
       minor = toMinor(sale.partial_balance, digits);
     }
-    if (mode && minor) {
+    if (minor) {
+      // A paid sale without a recorded method is not open: use the default group.
       payA.push({
         _: 'Pay',
-        Dsc: mode,
-        PayG: paymentGroupFor(mode, settings.paymentGroups, fallback),
+        Dsc: mode || 'Payment',
+        PayG: mode ? paymentGroupFor(mode, settings.paymentGroups, fallback) : fallback,
         Amt: money(minor, digits),
       });
       paidMinor += minor;
@@ -644,7 +701,7 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' 
     esr.TP = table;
   }
   if (profile.startTransaction) {
-    esr.D0 = efrDate(ordered || now);
+    esr.D0 = efrDate(ordered || now, zone);
     if (tid) {
       esr.TID = String(tid);
     }
@@ -723,7 +780,7 @@ function referenceFields(target, reference, original) {
 function buildVoidTransaction(
   original,
   reference,
-  { now = new Date(), reason = '', country = '' } = {}
+  { now = new Date(), reason = '', country = '', actor, settings = {} } = {}
 ) {
   const esr = original?.Tra?.ESR;
   if (!esr) {
@@ -731,7 +788,7 @@ function buildVoidTransaction(
       code: 'efr_void_without_original',
     });
   }
-  const profile = countryProfile(country);
+  const profile = countryProfile(country || settings.country);
   const amounts = (row, keys) => {
     const copy = { ...row };
     for (const key of keys) {
@@ -743,15 +800,22 @@ function buildVoidTransaction(
   };
   const voided = {
     Void: '1',
-    D: efrDate(now),
+    D: efrDate(now, settings.timeZone),
     TL: esr.TL,
     TT: esr.TT,
     T: negate(esr.T),
   };
-  for (const key of ['TaxId', 'Test', 'Opr', 'OprN', 'OprTIN', 'OprSSN', 'TP', 'DT', 'DO']) {
-    if (esr[key]) {
-      voided[key] = esr[key];
+  const acting = hasActor(actor)
+    ? actorFields({ ...settings, country: country || settings.country }, actor, now)
+    : null;
+  for (const key of ['TaxId', 'Test', ...OPERATOR_KEYS, 'TP', 'DT', 'DO']) {
+    const source = acting && OPERATOR_KEYS.includes(key) ? acting : esr;
+    if (source[key]) {
+      voided[key] = source[key];
     }
+  }
+  if (profile.startTransaction && esr.D0) {
+    voided.D0 = efrDate(now, settings.timeZone);
   }
   if (profile.operationType) {
     voided.FR_OperationType = 'Remboursement';
@@ -797,7 +861,10 @@ function buildReturnTransaction(sale, entry, reference, settings = {}, { now = n
   const groups = new Map();
   const posA = [];
   let linesMinor = 0;
-  const context = { registeredAt: efrDate(now), referenceFn: reference?.fn || '' };
+  const context = {
+    registeredAt: efrDate(now, settings.timeZone),
+    referenceFn: reference?.fn || '',
+  };
   lines.forEach((line, index) => {
     const mapped = linePositions(line, index + 1, settings, profile, digits, -1, context);
     posA.push(...mapped.rows);
@@ -891,7 +958,7 @@ function buildOperatorEvent(type, actor, settings = {}, { now = new Date() } = {
 function buildReprintTransaction(
   original,
   reference,
-  { now = new Date(), reason = 'Reprint', actor } = {}
+  { now = new Date(), reason = 'Reprint', actor, settings = {} } = {}
 ) {
   const esr = original?.Tra?.ESR;
   if (!esr) {
@@ -900,14 +967,12 @@ function buildReprintTransaction(
     });
   }
   const { TID, D0, ...rest } = esr;
-  const dup = { ...rest, NFS: 'DUP', D: efrDate(now) };
-  if (actor && (actor.id || actor.name)) {
-    if (actor.id) {
-      dup.Opr = clean(actor.id, 40);
+  const dup = { ...rest, NFS: 'DUP', D: efrDate(now, settings.timeZone) };
+  if (hasActor(actor)) {
+    for (const key of OPERATOR_KEYS) {
+      delete dup[key];
     }
-    if (actor.name) {
-      dup.OprN = clean(actor.name, 80);
-    }
+    Object.assign(dup, actorFields(settings, actor, now));
   }
   referenceFields(dup, reference, esr);
   if (reference?.code) {

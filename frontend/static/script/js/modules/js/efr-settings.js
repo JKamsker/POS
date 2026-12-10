@@ -31,6 +31,10 @@ PosnicPro.efrSettings = {
     },
     _countries: function (list, selected) {
         var esc = PosnicPro.efrSettings._esc;
+        /* Refresh and the event buttons reload the status only: a country the
+           person picked but did not save stays selected. */
+        var $country = $('#efr_country');
+        if ($country.children().length > 1 && $country.val() !== null) { selected = $country.val(); }
         var html = '<option value="">' + esc(PosnicPro.efrSettings._t('lang_efr_generic', 'Generic')) + '</option>';
         (list || []).forEach(function (c) {
             html += '<option value="' + esc(c.code) + '"' + (c.code === selected ? ' selected' : '') + '>' +
@@ -122,8 +126,16 @@ PosnicPro.efrSettings = {
         });
     },
     retry: function () {
+        var t = PosnicPro.efrSettings._t;
         PosnicPro.post({ url: 'efr/retry', data: JSON.stringify({}) }, function (response) {
-            PosnicPro.alert(response.type, response.message);
+            var d = (response && response.data) || {};
+            var text = response.message;
+            if (d.sent != null || d.rejected != null || d.pending != null) {
+                text = (d.sent || 0) + ' ' + t('lang_efr_retry_sent', 'sent') + ', ' +
+                    (d.rejected || 0) + ' ' + t('lang_efr_retry_rejected', 'refused') + ', ' +
+                    (d.pending || 0) + ' ' + t('lang_efr_retry_pending', 'still waiting');
+            }
+            PosnicPro.alert(response.type, text);
             PosnicPro.efrSettings.loadStatus();
         }, function () {
             PosnicPro.alert('error', PosnicPro.efrSettings._t('lang_efr_retry_failed', 'Could not resend to the EFR.'));
@@ -165,10 +177,28 @@ $(document).on('posnic:branch-changed', function () {
  */
 PosnicPro.efrSettings.afterPrint = function (saleId, data) {
     var efr = data && data.efr;
-    if (!efr || efr.status !== 'registered') return;
     if (PosnicPro.efrSettings._firstPrint === String(saleId)) {
         PosnicPro.efrSettings._firstPrint = null;
         return;
     }
+    if (!efr || efr.status !== 'registered') return;
+    /* A double click on Print must not register the same duplicate twice. */
+    var now = Date.now();
+    var last = PosnicPro.efrSettings._lastReprint;
+    if (last && last.id === String(saleId) && now - last.at < 5000) return;
+    PosnicPro.efrSettings._lastReprint = { id: String(saleId), at: now };
     PosnicPro.post({ url: 'efr/reprint/' + encodeURIComponent(saleId), data: JSON.stringify({}) }, function () {}, function () {});
+};
+
+/* The EFR printed the fiscal receipt on the fiscal printer (IT, PL, SK, LT, HU):
+   a second receipt from Posnic would be one the law does not know. A rejected
+   sale printed nothing fiscal, so the cashier still gets a (non-fiscal) receipt. */
+PosnicPro.efrSettings.printedFiscally = function (efr) {
+    return !!efr && efr.fiscal_printer === true && efr.status !== 'rejected';
+};
+
+/* The first print after saving is not a reprint: remember the sale so afterPrint
+   skips it once. Set whenever the sale is saved, whether or not it auto-prints. */
+PosnicPro.efrSettings.markFirstPrint = function (saleId) {
+    if (saleId) { PosnicPro.efrSettings._firstPrint = String(saleId); }
 };

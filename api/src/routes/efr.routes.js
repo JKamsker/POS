@@ -42,6 +42,13 @@ function scopeOf(req) {
   });
 }
 
+function masked(map) {
+  return Object.fromEntries(Object.keys(map || {}).map((key) => [key, '***']));
+}
+
+/* How long a person pressing a button here waits before "waiting for the EFR". */
+const ROUTE_BUDGET_MS = 20 * 1000;
+
 async function dbOf() {
   return require('../models/base.model').getDb();
 }
@@ -63,7 +70,13 @@ router.get('/settings', async (req, res) => {
     if (!scope) {
       return fail(res, 'Branch context is required');
     }
-    return ok(res, await efr.readSettings(await dbOf(), scope));
+    const settings = await efr.readSettings(await dbOf(), scope);
+    if (!isOwnerClass(req)) {
+      // Operators' tax and social security numbers are for the owner's eyes.
+      settings.operator_tins = masked(settings.operator_tins);
+      settings.operator_ssns = masked(settings.operator_ssns);
+    }
+    return ok(res, settings);
   } catch (error) {
     console.error('[efr] settings read failed:', error);
     return fail(res, 'Could not read EFR settings', 500);
@@ -152,8 +165,9 @@ router.post('/event', async (req, res) => {
     if (!MANUAL_EVENTS.includes(type)) {
       return fail(res, 'Unknown EFR event');
     }
+    // Reports and cash movements are fiscal records of the whole register: owner-class only.
     const reportOrCash = ['x', 'z', 'null', 'opening', 'cash_in', 'cash_out'].includes(type);
-    if (reportOrCash && req.user?.access?.sales?.write === false) {
+    if (reportOrCash && !isOwnerClass(req)) {
       return fail(res, 'Unauthorized access', 403);
     }
     const context = scopeOf(req);
@@ -169,7 +183,7 @@ router.post('/event', async (req, res) => {
         description: req.body?.description,
         actor: { id: user._id, name: user.username || user.name },
       },
-      { db: await dbOf() }
+      { db: await dbOf(), budgetMs: ROUTE_BUDGET_MS }
     );
     if (!outcome) {
       return fail(res, 'Fiscalization (EFR) is switched off for this branch');
@@ -200,7 +214,11 @@ router.post('/reprint/:saleId', async (req, res) => {
       String(req.params.saleId || ''),
       { licenseId: context.license, branchId: context.branchId },
       { id: user._id, name: user.username || user.name },
-      { db: await dbOf(), reason: String(req.body?.reason || 'Reprint').slice(0, 120) }
+      {
+        db: await dbOf(),
+        reason: String(req.body?.reason || 'Reprint').slice(0, 120),
+        budgetMs: ROUTE_BUDGET_MS,
+      }
     );
     return ok(res, outcome);
   } catch (error) {
