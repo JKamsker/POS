@@ -139,7 +139,10 @@
                 // Keep the same id and payload on an uncertain retry.
                 $modal.find('.pc-back').hide();
             } finally { busy = false; $modal.find('button').prop('disabled', false); }
-            if (result?.saved && result.print === true) PosnicPro.sales.view.printSale(id, 'sale');
+            if (result?.saved && result.efr && PosnicPro.sales.warnFiscalRegistration) PosnicPro.sales.warnFiscalRegistration(result.efr);
+            if (result?.saved && PosnicPro.efrSettings) PosnicPro.efrSettings.markFirstPrint(id);
+            const printedByEfr = !!(PosnicPro.efrSettings && PosnicPro.efrSettings.printedFiscally(result?.efr));
+            if (result?.saved && result.print === true && !printedByEfr) PosnicPro.sales.view.printSale(id, 'sale');
         });
         $modal.on('hide.bs.modal', event => { if (busy) event.preventDefault(); });
         $modal.on('hidden.bs.modal', () => $modal.remove());

@@ -271,7 +271,11 @@ async function save(req) {
   if (previous) {
     if (previous.fingerprint !== requestHash)
       fail('This request was already used. Reopen the correction.', 409);
-    return { saved: true, print: [true, 'true'].includes(c.branch.printall) };
+    return {
+      saved: true,
+      print: [true, 'true'].includes(c.branch.printall),
+      ...(sale.efr ? { efr: sale.efr } : {}),
+    };
   }
   if (![true, 'true'].includes(c.branch.allow_payment_correction))
     fail('Enable payment corrections in Sale settings first.', 403);
@@ -322,6 +326,26 @@ async function save(req) {
     );
   if (!claimed.matchedCount) fail('This sale changed. Reopen and review it.', 409);
   await recover(req.db, c, id);
-  return { saved: true, print: [true, 'true'].includes(c.branch.printall) };
+  const efr = await fiscalize(req, c, id);
+  return {
+    saved: true,
+    print: [true, 'true'].includes(c.branch.printall),
+    ...(efr ? { efr } : {}),
+  };
+}
+/* A changed tender is a corrected receipt for the fiscal register (EFR; off
+   unless the shop switched it on). Never fails or holds up the correction. */
+function fiscalize(req, c, id) {
+  const efr = require('./efr-fiscalization');
+  return efr.quietly('payment correction', () =>
+    efr.afterSaleSaved(
+      String(id),
+      { licenseId: c.license, branchId: c.branchId },
+      {
+        db: req.db,
+        actor: { id: req.user._id, name: req.user.username || req.user.name },
+      }
+    )
+  );
 }
 module.exports = { read, save, recover, REASONS, normalize };

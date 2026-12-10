@@ -1029,6 +1029,21 @@ class SalesController extends BaseController {
         );
       }
 
+      // A paid-bill correction commits outside processSale; give the EFR the
+      // corrected receipt the same way (void + re-register when it changed).
+      if (payload.paid_bill_correction) {
+        try {
+          const efr = await require('../services/efr-fiscalization').afterSaleSaved(id, context, {
+            actor: { id: req.user?._id, name: req.user?.username || req.user?.name },
+          });
+          if (efr && result.data && typeof result.data === 'object') {
+            result.data.efr = efr;
+          }
+        } catch (efrError) {
+          console.error('[efr] fiscalization after paid-bill correction failed:', efrError.message);
+        }
+      }
+
       if (auditChanges.priceChanges.length) {
         await writeSaleAudit(
           req,
@@ -1225,6 +1240,7 @@ class SalesController extends BaseController {
         Object.prototype.hasOwnProperty.call(result, 'status')
       ) {
         if (result.status === true && result.data != null) {
+          await require('../services/efr-fiscalization').decorateForPrint(result.data);
           return this.success(res, result.data, SUCCESS_MESSAGES.GET_SUCCESSFULLY);
         }
         return this.error(res, ERROR_MESSAGES.SALES_DETAILS_NOT_FOUND, 404, result);
@@ -1349,10 +1365,30 @@ class SalesController extends BaseController {
       const deletedSales = await Promise.all(
         validIds.map((id) => salesService.getSaleById(id, { SaleModel }))
       );
-      const result = await salesService.deleteSales(validIds, {
-        SaleModel,
-        requireRecycleBackup: true,
-      });
+      // The fiscal void is written before the sale goes, so a stop in between cannot lose it.
+      const efrFiscal = require('../services/efr-fiscalization');
+      const efrContext = { licenseId: BaseModel.license, branchId: BaseModel.currentBranch };
+      const efrActor = { actor: { id: req.user?._id, name: req.user?.username || req.user?.name } };
+      const efrHeld = await efrFiscal.quietly('void before sale delete', () =>
+        efrFiscal.beforeSalesDeleted(deletedSales.filter(Boolean), efrContext, efrActor)
+      );
+      let result;
+      try {
+        result = await salesService.deleteSales(validIds, {
+          SaleModel,
+          requireRecycleBackup: true,
+        });
+      } catch (deleteError) {
+        await efrFiscal.quietly('void after failed delete', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
+        throw deleteError;
+      }
+      if (!result || result.status !== true) {
+        await efrFiscal.quietly('void after refused delete', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
+      }
 
       // Mirror PHP sales.php::delete behaviour, which calls
       // SalesModel::deleteSaleCollectionData and forwards its
@@ -1363,6 +1399,10 @@ class SalesController extends BaseController {
       }
 
       if (result.status === true) {
+        // A deleted sale that reached the fiscal register is voided there.
+        await efrFiscal.quietly('void after sale delete', () =>
+          efrFiscal.afterSalesDeleted(deletedSales.filter(Boolean), efrContext, efrActor)
+        );
         await Promise.all(
           validIds.map((id, index) =>
             writeSaleAudit(req, 'delete', deletedSales[index]?.sales_id || id, 'Sale deleted', {
@@ -6072,6 +6112,20 @@ class SalesController extends BaseController {
           }
         );
 
+        // The return is its own fiscal receipt, referencing the original sale.
+        const efrReturn = await require('../services/efr-fiscalization').quietly(
+          'return after refund',
+          () =>
+            require('../services/efr-fiscalization').afterSaleReturned(
+              // The same id the return itself used (sale.repository returnSalesOrder).
+              data.sales_id || data.id || data.sale_id || data.sales_document_id,
+              { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
+            )
+        );
+        if (efrReturn && result.data && typeof result.data === 'object') {
+          result.data.efr = efrReturn;
+        }
+
         return this.success(res, result.data, SUCCESS_MESSAGES.RETURN_SALES_UPDATED_SUCCESSFULLY);
       } else {
         return this.error(res, result.message, result.statusCode || 404);
@@ -8644,10 +8698,29 @@ class SalesController extends BaseController {
         return this.error(res, 'Sale is already cancelled', 400);
       }
 
+      // The fiscal void is written before the sale goes, as in delete().
+      const efrFiscal = require('../services/efr-fiscalization');
+      const efrContext = { licenseId: BaseModel.license, branchId: BaseModel.currentBranch };
+      const efrActor = { actor: { id: req.user?._id, name: req.user?.username || req.user?.name } };
+      const efrHeld = await efrFiscal.quietly('void before sale cancel', () =>
+        efrFiscal.beforeSalesDeleted([sale], efrContext, efrActor)
+      );
+
       // Use the delete service which handles stock reversal and wallet updates
-      const result = await salesService.deleteSales([saleId], { SaleModel });
+      let result;
+      try {
+        result = await salesService.deleteSales([saleId], { SaleModel });
+      } catch (deleteError) {
+        await efrFiscal.quietly('void after failed cancel', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
+        throw deleteError;
+      }
 
       if (result && result.status === true) {
+        await efrFiscal.quietly('void after sale cancel', () =>
+          efrFiscal.afterSalesDeleted([sale], efrContext, efrActor)
+        );
         await writeSaleAudit(req, 'cancel', sale.sales_id || saleId, 'Sale cancelled', {
           sales_id: sale.sales_id || '',
           total: sale.sales_total || sale.total || 0,
@@ -8672,6 +8745,9 @@ class SalesController extends BaseController {
         }
         return this.success(res, result.data, 'Sale cancelled');
       } else {
+        await efrFiscal.quietly('void after failed cancel', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
         return this.error(res, result?.message || 'Failed to cancel sale', 500);
       }
     } catch (error) {

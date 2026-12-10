@@ -1287,3 +1287,62 @@ describe('response format integrity (PHP-compatible { type, message, data })', (
     expect(payload).not.toHaveProperty('success');
   });
 });
+
+// =============================================================================
+// Fiscal register (EFR) events
+// =============================================================================
+
+describe('EFR events', () => {
+  const efr = require('../../../src/services/efr-fiscalization');
+  const OTHER_BRANCH = '64f8f2f4c2b9c0a1e4b44444';
+
+  test('each request reports its own branch, even when another request runs in between', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    let releaseFirst;
+    branchesService.getBranchById
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = () => resolve({ branch_name: 'A' });
+          })
+      )
+      .mockResolvedValueOnce({ branch_name: 'B' });
+    ctrl.service.registerInOutDetail = jest.fn().mockResolvedValue({ status: true, data: {} });
+    const user = (branch) => adminUser({ branch_id: branch, branch_name: undefined });
+    const first = ctrl.registerInDetail(
+      mockReq({ user: user(VALID_BRANCH), body: { in_amount: 5 } }),
+      mockRes()
+    );
+    await ctrl.registerInDetail(
+      mockReq({ user: user(OTHER_BRANCH), body: { in_amount: 7 } }),
+      mockRes()
+    );
+    releaseFirst();
+    await first;
+    const branches = record.mock.calls.map(([scope, event]) => [event.amount, scope.branchId]);
+    expect(branches).toEqual(
+      expect.arrayContaining([
+        [7, OTHER_BRANCH],
+        [5, VALID_BRANCH],
+      ])
+    );
+    record.mockRestore();
+  });
+
+  test('deleting a cash in/out entry registers its reversal', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.registerModel.getCollection = jest.fn().mockResolvedValue({
+      findOne: jest.fn().mockResolvedValue({ cashInOutDetail: [{ cashin_amount: 50 }] }),
+    });
+    ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({ status: true, data: {} });
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, index: 0 } }),
+      mockRes()
+    );
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ branchId: VALID_BRANCH }),
+      expect.objectContaining({ type: 'cash_out', amount: 50 })
+    );
+    record.mockRestore();
+  });
+});

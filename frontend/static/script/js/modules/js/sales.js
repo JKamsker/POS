@@ -4598,10 +4598,16 @@ PosnicPro.sales.addSale = {
                             button: "Ok",
                         });
                     }
+                    PosnicPro.sales.warnFiscalRegistration(response.data.efr);
                     var askPrint = PosnicPro.askposnic && PosnicPro.askposnic.checkout && PosnicPro.askposnic.checkout.print === true;
                     if (PosnicPro.askposnic) PosnicPro.askposnic.checkout = null;
                     $('#ask_checkout_payment').remove();
-                    if (PosnicPro.sales.saleProcess !== 'KOT' && (PosnicPro.sales.parkedMenu.printEnabled(response.data.print) || askPrint)) {
+                    /* Where a fiscal printer is in use (IT, PL, SK, LT, HU) the EFR has
+                       already printed the fiscal receipt; a second one from Posnic
+                       would be a receipt the law does not know. */
+                    var efrPrinted = PosnicPro.efrSettings && PosnicPro.efrSettings.printedFiscally(response.data.efr);
+                    if (PosnicPro.efrSettings) { PosnicPro.efrSettings.markFirstPrint(response.data.sales_id); }
+                    if (!efrPrinted && PosnicPro.sales.saleProcess !== 'KOT' && (PosnicPro.sales.parkedMenu.printEnabled(response.data.print) || askPrint)) {
                         PosnicPro.sales.view.printSale(response.data.sales_id, 'sale');
                     }
                     if (isKotNewSale && PosnicPro.kotPrint) PosnicPro.kotPrint.afterSave(response.data.sales_id);
@@ -5210,6 +5216,11 @@ PosnicPro.sales.editSale = {
                         saleId = String(SalesDocumentId || '');
                     }
 
+                    /* Corrected paid bills, held-bill and KOT completion are fiscalized too. */
+                    if (response.data && typeof response.data === 'object') {
+                        PosnicPro.sales.warnFiscalRegistration(response.data.efr);
+                    }
+
                     $('#extraDisc').text(0);
                     $('#extraDisc').editable('setValue', 0);
                     /*
@@ -5292,9 +5303,11 @@ PosnicPro.sales.editSale = {
 
                     // Auto-print on KOT settlement when printall setting is enabled
                     if (isKotOrderEditFlow && PosnicPro.kotPrint) PosnicPro.kotPrint.afterSave(saleId);
+                    if (saleId && PosnicPro.efrSettings) { PosnicPro.efrSettings.markFirstPrint(saleId); }
                     if ((isKotPaymentOnlyFlow || completingParkedSale) &&
                         response &&
                         typeof response.data === 'object' &&
+                        !(PosnicPro.efrSettings && PosnicPro.efrSettings.printedFiscally(response.data.efr)) &&
                         PosnicPro.sales.parkedMenu.printEnabled(response.data.print) &&
                         saleId) {
                         PosnicPro.sales.view.printSale(saleId, 'sale');
@@ -14108,3 +14121,40 @@ $(document).on('focusin click', '#sales_new input[name="addSalesLineItemQty"], #
     setInterval(checkAvailability, 15000);
     window.addEventListener('focus', checkAvailability);
 })();
+
+/*
+ * The fiscal register's answer to the sale just saved (efsta EFR, see
+ * docs/EFR_FISCALIZATION.md). Silent when it was registered or when the shop
+ * does not fiscalize. Otherwise the cashier is told, because the receipt in
+ * their hand is not (yet) a fiscal receipt: pending ones are resent
+ * automatically, a rejected one needs someone to look at Settings >
+ * Fiscalization. The EFR's own UserMessage is shown when it sent one - the
+ * EFR documentation requires it to be displayed, also on a registered sale.
+ */
+PosnicPro.sales.warnFiscalRegistration = function (efr) {
+    if (!efr || typeof efr !== 'object') return;
+    var t = function (key, fallback) {
+        return PosnicPro.i18n && PosnicPro.i18n.t ? PosnicPro.i18n.t(key, fallback) : fallback;
+    };
+    if (efr.status === 'registered') {
+        if (!efr.message) return;
+        swal({
+            title: t('lang_efr_message_title', 'Message from the fiscal register'),
+            text: String(efr.message),
+            icon: 'info',
+            button: 'Ok',
+        });
+        return;
+    }
+    var rejected = efr.status === 'rejected';
+    var text = rejected
+        ? t('lang_efr_rejected', 'The fiscal register refused this sale. Check Settings > Fiscalization.')
+        : t('lang_efr_pending', 'The fiscal register could not be reached. The sale is saved and will be sent again automatically.');
+    if (efr.message) text += '\n\n' + efr.message;
+    swal({
+        title: rejected ? t('lang_efr_rejected_title', 'Not fiscally registered') : t('lang_efr_pending_title', 'Fiscal registration pending'),
+        text: text,
+        icon: 'warning',
+        button: 'Ok',
+    });
+};

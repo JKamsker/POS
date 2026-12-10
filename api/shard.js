@@ -287,8 +287,13 @@ async function main() {
   const releaseExtensions = await require('./src/services/extension-shard-runtime').start({ tenants: byHost.values() });
   app.locals.releaseExtensionRuntime = releaseExtensions;
   require('./src/services/ask-posnic-runner.service').start({ tenants: () => byHost.values() });
+  // Fiscal receipts (EFR) waiting in any shop are resent; once per shop database.
+  const recoverEfr = () => {
+    for (const t of byHost.values()) require('./src/services/efr-fiscalization').startBackgroundRecovery(t.db);
+  };
+  recoverEfr();
   setInterval(() => {
-    loadRegistry().catch((e) => console.error('[shard] refresh failed:', e.message));
+    loadRegistry().then(recoverEfr).catch((e) => console.error('[shard] refresh failed:', e.message));
   }, RELOAD_MS).unref();
 
   const server = http.createServer((req, res) => {

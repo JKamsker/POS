@@ -7,6 +7,37 @@
     var on = function (v) { return v === true || v === 'true' || v === 'enable'; };
     var copy = function (v) { return JSON.parse(JSON.stringify(v)); };
     function label(value) { return PosnicPro.receiptDesignLabel ? PosnicPro.receiptDesignLabel(value) : value; }
+    /*
+     * The fiscal register's part of the receipt (efsta EFR). Not a design
+     * block a shop can drag away: when a sale was fiscalized, the law of the
+     * shop's country decides that the signature data is printed - every tag
+     * as "label value", and the code as a QR. Sales that were not sent to an
+     * EFR carry no `efr` and print exactly as before.
+     */
+    function fiscalBlock(data) {
+        var efr = data && data.efr;
+        if (!efr || typeof efr !== 'object') return '';
+        if (efr.status === 'registered' && efr.fiscal_printer === true) {
+            /* The fiscal receipt came out of the fiscal printer; this one is a copy. */
+            return '<section class="rd-block rd-fiscal" style="text-align:center;font-size:10px">' +
+                esc(label('Not a fiscal receipt - the fiscal receipt was printed by the fiscal printer')) +
+                (efr.fn ? '<div>' + esc(label('Fiscal no.')) + ' ' + esc(efr.fn) + '</div>' : '') + '</section>';
+        }
+        if (efr.status !== 'registered') {
+            var notice = efr.status === 'pending'
+                ? label('Fiscal registration pending')
+                : label('Not fiscally registered');
+            return '<section class="rd-block rd-fiscal" style="text-align:center;font-size:11px;font-weight:bold">' + esc(notice) + '</section>';
+        }
+        var rows = (Array.isArray(efr.tags) ? efr.tags : []).map(function (tag) {
+            return '<div style="overflow-wrap:anywhere">' + esc(tag.label || tag.name || '') + ' ' + esc(tag.value || '') + '</div>';
+        }).join('');
+        if (efr.fn) rows = '<div style="overflow-wrap:anywhere">' + esc(label('Fiscal no.')) + ' ' + esc(efr.fn) + '</div>' + rows;
+        var qr = /^data:image\/png;base64,/.test(efr.qr || '') && contract.image(efr.qr)
+            ? '<img class="rd-fiscal-qr" src="' + esc(efr.qr) + '" alt="' + esc(label('Fiscal QR code')) + '" style="display:block;margin:2mm auto 0;width:30mm;height:30mm;image-rendering:pixelated">'
+            : '';
+        return '<section class="rd-block rd-fiscal" style="text-align:center;font-size:10px;line-height:1.35;margin-top:2mm">' + rows + qr + '</section>';
+    }
     function block(type, extra) { return Object.assign({ id: 'b' + Math.random().toString(36).slice(2), type: type, align: 'left' }, extra || {}); }
     // A clean starting template, separate from migrating a shop's legacy settings.
     function standardLayout(format) {
@@ -386,6 +417,7 @@
             var quoteFont = format === '80' && quoteQr ? (qrSize === 26 ? 9 : 10) : 12;
             html += '<section class="rd-block rd-quote" style="display:flex;align-items:center;justify-content:center;gap:2mm;max-width:110mm;margin:2mm auto;' + (format === '58' ? 'flex-direction:column;' : '') + 'text-align:center;font-size:' + quoteFont + 'px;font-family:Nirmala UI,Noto Sans Tamil,sans-serif"><div style="min-width:0;white-space:pre-line;overflow-wrap:anywhere;line-height:1.45">' + esc(data.receipt_quote.text) + '</div>' + (quoteQr ? '<img class="rd-quote-qr" src="' + esc(data.receipt_quote.qr) + '" alt="Scan for Tamil and English meaning" style="display:block;flex-shrink:0;width:' + qrSize + 'mm;height:' + qrSize + 'mm;image-rendering:pixelated">' : '') + '</section>';
         }
+        html += fiscalBlock(data);
         if (designs.customHeading) html = '<div class="rd-custom-heading" style="text-align:center;font-weight:bold;overflow-wrap:anywhere">' + esc(designs.customHeading) + '</div>' + html;
         if (designs.showBranding !== false) html += '<section class="rd-block rd-branding" style="text-align:center;font-size:10px;white-space:pre-line">' + esc(String(designs.brandingText || '').trim() || 'Made with Posnic · posnic.com') + '</section>';
         if (pendingGoods) html += '<section class="rd-block rd-payment-status">' + esc(label('Payment pending')) + '</section>';

@@ -2449,6 +2449,9 @@
   "The family needs a product name.": [
     "src/services/item.service.js"
   ],
+  "The fiscal register is slow; the receipt is sent in the background.": [
+    "src/services/efr-fiscalization.js"
+  ],
   "The live voice service did not answer": [
     "src/services/ai.service.js"
   ],

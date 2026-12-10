@@ -123,6 +123,8 @@ const startServer = async () => {
         });
       server.once('close', stopNotifications);
       require('./src/services/ask-posnic-runner.service').start();
+      // Fiscal receipts left waiting before a restart are resent without waiting for the next sale.
+      require('./src/services/efr-fiscalization').startBackgroundRecovery(mongoose.connection.db);
       console.log('🚀 =====================================');
       console.log(`🚀 Server running on http://localhost:${PORT}`);
       console.log(`🚀 Environment: ${process.env.NODE_ENV || 'development'}`);

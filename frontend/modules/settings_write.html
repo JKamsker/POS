@@ -159,6 +159,11 @@
                                     aria-controls="v-pills-tillpin" aria-selected="false"><i class="feather icon-lock mr-2"></i>
                                     <lang class="lang_tilllock_title">Till PIN Lock</lang>
                                 </a>
+                                <a class="nav-link mb-2" data-module="branch" data-access="write"
+                                    id="v-pills-fiscalization-tab" data-toggle="pill" href="#v-pills-fiscalization" role="tab"
+                                    aria-controls="v-pills-fiscalization" aria-selected="false"><i class="feather icon-shield mr-2"></i>
+                                    <lang class="lang_efr_fiscalization">Fiscalization (EFR)</lang>
+                                </a>
                                 <a class="nav-link mb-2" data-module="branch" data-access="write" id="v-pills-workforce-tab"
                                     data-toggle="pill" href="#v-pills-workforce" role="tab"
                                     aria-controls="v-pills-workforce" aria-selected="false"
@@ -4312,6 +4317,147 @@
                                                     </select>
                                                 </div>
                                             </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Fiscalization (efsta EFR): see docs/EFR_FISCALIZATION.md.
+                             Its own settings, saved through /efr/settings, never the
+                             shop-wide settings form: the EFR address and terminal number
+                             belong to this till, like a printer. Off until switched on. -->
+                        <div class="tab-pane fade" data-module="branch" data-access="write" id="v-pills-fiscalization"
+                            role="tabpanel" aria-labelledby="v-pills-fiscalization-tab">
+                            <div class="card m-b-30">
+                                <div class="card-header">
+                                    <h5 class="card-title mb-0"><lang class="lang_efr_fiscalization">Fiscalization (EFR)</lang></h5>
+                                    <small class="text-muted"><lang class="lang_efr_hint">Send every finished sale to the efsta Fiscal Register (EFR) and print its signature on the receipt.</lang></small>
+                                </div>
+                                <div class="card-body">
+                                    <form id="efr_settings_form" onsubmit="PosnicPro.efrSettings.save(); return false;">
+                                        <div class="fc-section">
+                                            <div class="custom-control custom-switch mb-3">
+                                                <input type="checkbox" class="custom-control-input" id="efr_enabled" name="enabled">
+                                                <label class="custom-control-label" for="efr_enabled"><lang class="lang_efr_enabled">Fiscalize sales through the EFR</lang></label>
+                                            </div>
+                                            <div class="form-row">
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_country"><lang class="lang_efr_country">Country of the EFR</lang></label>
+                                                    <select class="form-control border-control" id="efr_country" name="country"
+                                                        data-search-aliases="Austria|Belgium|Czechia|Germany|Denmark|Spain|France|Croatia|Hungary|Italy|Lithuania|Norway|Poland|Portugal|Sweden|Slovenia|Slovakia">
+                                                        <option value=""><lang class="lang_efr_generic">Generic</lang></option>
+                                                    </select>
+                                                    <small class="text-muted" id="efr_country_hint"><lang class="lang_efr_country_hint">Decides which country rules are added to every transaction.</lang></small>
+                                                </div>
+                                            </div>
+                                            <div class="form-row">
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_url"><lang class="lang_efr_url">EFR address (default http://localhost:5618)</lang></label>
+                                                    <input type="url" class="form-control border-control" id="efr_url" name="url">
+                                                </div>
+                                                <div class="form-group col-md-2">
+                                                    <label for="efr_tl"><lang class="lang_efr_tl">Location (TL)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_tl" name="tl" maxlength="40">
+                                                </div>
+                                                <div class="form-group col-md-2">
+                                                    <label for="efr_tt"><lang class="lang_efr_tt">Terminal (TT)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_tt" name="tt" maxlength="40">
+                                                </div>
+                                                <div class="form-group col-md-2">
+                                                    <label for="efr_timeout_ms"><lang class="lang_efr_timeout">Timeout (ms)</lang></label>
+                                                    <input type="number" class="form-control border-control" id="efr_timeout_ms" name="timeout_ms" min="1000" max="120000" step="1000">
+                                                </div>
+                                            </div>
+                                            <div class="form-row">
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_tax_groups"><lang class="lang_efr_tax_groups">Tax groups (rate=group)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_tax_groups" name="tax_groups" placeholder="20=A, 10=B, 13=C, 0=D">
+                                                    <small class="text-muted"><lang class="lang_efr_tax_groups_hint">As configured in the EFR. A rate without a group is sent as the rate itself.</lang></small>
+                                                </div>
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_payment_groups"><lang class="lang_efr_payment_groups">Payment methods (name=group)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_payment_groups" name="payment_groups">
+                                                    <small class="text-muted"><lang class="lang_efr_payment_groups_hint">Only for names that are not recognised automatically (cash, card, UPI ...), for example: House card=title</lang></small>
+                                                </div>
+                                            </div>
+                                            <div class="form-row">
+                                                <div class="form-group col-md-4">
+                                                    <label for="efr_default_payment_group"><lang class="lang_efr_default_payment_group">Unknown payment methods count as</lang></label>
+                                                    <select class="form-control border-control" id="efr_default_payment_group" name="default_payment_group">
+                                                        <option value="creditcard"><lang class="lang_efr_group_creditcard">Credit card</lang></option>
+                                                        <option value="debitcard"><lang class="lang_efr_group_debitcard">Debit card</lang></option>
+                                                        <option value="mobile"><lang class="lang_efr_group_mobile">Mobile payment</lang></option>
+                                                        <option value="cash"><lang class="lang_efr_group_cash">Cash</lang></option>
+                                                        <option value="title"><lang class="lang_efr_group_title">Voucher</lang></option>
+                                                        <option value="check"><lang class="lang_efr_group_check">Cheque</lang></option>
+                                                        <option value="open"><lang class="lang_efr_group_open">On account</lang></option>
+                                                        <option value="change"><lang class="lang_efr_group_change">Change</lang></option>
+                                                        <option value="refund"><lang class="lang_efr_group_refund">Refund</lang></option>
+                                                        <option value="atm"><lang class="lang_efr_group_atm">ATM</lang></option>
+                                                        <option value="foreign"><lang class="lang_efr_group_foreign">Foreign currency</lang></option>
+                                                        <option value="creditnote"><lang class="lang_efr_group_creditnote">Credit note</lang></option>
+                                                        <option value="loyalty"><lang class="lang_efr_group_loyalty">Loyalty points</lang></option>
+                                                        <option value="rounding"><lang class="lang_efr_group_rounding">Rounding</lang></option>
+                                                    </select>
+                                                </div>
+                                                <div class="form-group col-md-4">
+                                                    <label for="efr_tax_id"><lang class="lang_efr_tax_id">Company VAT number (multi-company EFR only)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_tax_id" name="tax_id" maxlength="40">
+                                                </div>
+                                                <div class="form-group col-md-4 d-flex align-items-end">
+                                                    <div class="custom-control custom-switch mb-2">
+                                                        <input type="checkbox" class="custom-control-input" id="efr_test" name="test">
+                                                        <label class="custom-control-label" for="efr_test"><lang class="lang_efr_test">Mark receipts as test / training</lang></label>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            <div class="form-row">
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_operator_tins"><lang class="lang_efr_operator_tins">Operator tax numbers (user=number)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_operator_tins" name="operator_tins"
+                                                        data-search-aliases="OIB|OprTIN|operator tax number">
+                                                    <small class="text-muted"><lang class="lang_efr_operator_tins_hint">Belgium, Croatia and Slovenia: the cashier's tax number, by user name or id, for example: anna=01234567890</lang></small>
+                                                </div>
+                                                <div class="form-group col-md-4">
+                                                    <label for="efr_operator_ssns"><lang class="lang_efr_operator_ssns">Operator social security numbers (user=number)</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_operator_ssns" name="operator_ssns">
+                                                    <small class="text-muted"><lang class="lang_efr_operator_ssns_hint">Belgium only.</lang></small>
+                                                </div>
+                                                <div class="form-group col-md-2">
+                                                    <label for="efr_non_taxable_group"><lang class="lang_efr_non_taxable_group">Tax group for cash in/out</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_non_taxable_group" name="non_taxable_group" maxlength="10" placeholder="E">
+                                                </div>
+                                            </div>
+                                            <button type="submit" class="btn btn-primary"><lang class="lang_efr_save">Save</lang></button>
+                                        </div>
+                                    </form>
+                                    <div class="fc-section mt-4">
+                                        <h6 class="fc-title"><lang class="lang_efr_status">Status</lang></h6>
+                                        <div class="d-flex align-items-center flex-wrap mb-2" style="gap:10px;">
+                                            <span id="efr_status_text" class="text-muted"></span>
+                                            <button type="button" class="btn btn-sm btn-outline-primary" onclick="PosnicPro.efrSettings.loadStatus();"><i class="feather icon-refresh-cw mr-1"></i><lang class="lang_refresh">Refresh</lang></button>
+                                            <button type="button" class="btn btn-sm btn-outline-primary" onclick="PosnicPro.efrSettings.retry();"><i class="feather icon-send mr-1"></i><lang class="lang_efr_retry">Send waiting receipts now</lang></button>
+                                        </div>
+                                        <div class="d-flex align-items-center flex-wrap mb-3" style="gap:10px;">
+                                            <button type="button" class="btn btn-sm btn-outline-secondary" onclick="PosnicPro.efrSettings.event('x');"><lang class="lang_efr_x_report">X report</lang></button>
+                                            <button type="button" class="btn btn-sm btn-outline-secondary" onclick="PosnicPro.efrSettings.event('z');"><lang class="lang_efr_z_report">Z report (close the day)</lang></button>
+                                            <button type="button" class="btn btn-sm btn-outline-secondary" onclick="PosnicPro.efrSettings.event('null');"><lang class="lang_efr_null_receipt">Zero receipt</lang></button>
+                                            <button type="button" class="btn btn-sm btn-outline-secondary" id="efr_logout_button" style="display:none" onclick="PosnicPro.efrSettings.event('logout');"><lang class="lang_efr_logout">Log my operator out</lang></button>
+                                        </div>
+                                        <div class="table-responsive">
+                                            <table class="table table-borderless table-sm" width="100%">
+                                                <thead>
+                                                    <tr>
+                                                        <th><lang class="lang_efr_sale">Sale</lang></th>
+                                                        <th><lang class="lang_efr_kind">Type</lang></th>
+                                                        <th><lang class="lang_efr_state">Status</lang></th>
+                                                        <th><lang class="lang_efr_fn">Fiscal no.</lang></th>
+                                                        <th><lang class="lang_message">Message</lang></th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody id="efr_recent"></tbody>
+                                            </table>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
