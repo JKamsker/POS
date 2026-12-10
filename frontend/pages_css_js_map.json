@@ -161,6 +161,7 @@
             "static/script/js/modules/js/kot_v2.js",
             "static/script/js/modules/js/kothistory.js",
             "static/script/js/modules/js/settings.js",
+            "static/script/js/modules/js/efr-settings.js",
             "static/script/js/modules/js/wording-editor.js",
             "static/script/js/modules/js/desktop-settings.js",
             "static/script/js/modules/js/print-tills.js",

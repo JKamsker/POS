@@ -4598,6 +4598,7 @@ PosnicPro.sales.addSale = {
                             button: "Ok",
                         });
                     }
+                    PosnicPro.sales.warnFiscalRegistration(response.data.efr);
                     var askPrint = PosnicPro.askposnic && PosnicPro.askposnic.checkout && PosnicPro.askposnic.checkout.print === true;
                     if (PosnicPro.askposnic) PosnicPro.askposnic.checkout = null;
                     $('#ask_checkout_payment').remove();
@@ -14108,3 +14109,30 @@ $(document).on('focusin click', '#sales_new input[name="addSalesLineItemQty"], #
     setInterval(checkAvailability, 15000);
     window.addEventListener('focus', checkAvailability);
 })();
+
+/*
+ * The fiscal register's answer to the sale just saved (efsta EFR, see
+ * docs/EFR_FISCALIZATION.md). Silent when it was registered or when the shop
+ * does not fiscalize. Otherwise the cashier is told, because the receipt in
+ * their hand is not (yet) a fiscal receipt: pending ones are resent
+ * automatically, a rejected one needs someone to look at Settings >
+ * Fiscalization. The EFR's own UserMessage is shown when it sent one - the
+ * EFR documentation requires it to be displayed.
+ */
+PosnicPro.sales.warnFiscalRegistration = function (efr) {
+    if (!efr || typeof efr !== 'object' || efr.status === 'registered') return;
+    var t = function (key, fallback) {
+        return PosnicPro.i18n && PosnicPro.i18n.t ? PosnicPro.i18n.t(key, fallback) : fallback;
+    };
+    var rejected = efr.status === 'rejected';
+    var text = rejected
+        ? t('lang_efr_rejected', 'The fiscal register refused this sale. Check Settings > Fiscalization.')
+        : t('lang_efr_pending', 'The fiscal register could not be reached. The sale is saved and will be sent again automatically.');
+    if (efr.message) text += '\n\n' + efr.message;
+    swal({
+        title: rejected ? t('lang_efr_rejected_title', 'Not fiscally registered') : t('lang_efr_pending_title', 'Fiscal registration pending'),
+        text: text,
+        icon: 'warning',
+        button: 'Ok',
+    });
+};

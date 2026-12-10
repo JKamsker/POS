@@ -1,0 +1,234 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  buildSaleTransaction,
+  buildVoidTransaction,
+  paymentGroupFor,
+  taxGroupFor,
+  efrDate,
+} = require('../src/services/efr-receipt');
+
+const cents = (value) => Math.round(Number(value) * 100);
+const sum = (rows, key = 'Amt') => rows.reduce((total, row) => total + cents(row[key]), 0);
+
+function sale(overrides = {}) {
+  return {
+    _id: 'sale-1',
+    sales_id: 'INV-12',
+    sale_process: 'Add',
+    payment_status: 'Paid',
+    user_id: 'u1',
+    user_name: 'Anna',
+    table_number: '4',
+    items: [
+      // tax-inclusive, 2 x 11.90 at 19 %
+      {
+        name: 'Espresso',
+        item_quantity: 2,
+        item_price: 11.9,
+        tax: 19,
+        tax_type: 'inclusive',
+        total: 23.8,
+        item_sku: 'ESP',
+        barcode_id: '4012345678901',
+        category_id: 'c1',
+        category_name: 'Drinks',
+        item_unit: 'qty',
+      },
+      // tax-exclusive 10.00 net at 7 %, 10 % line discount -> 9.00 + 0.63
+      {
+        name: 'Cake',
+        item_quantity: 1,
+        item_price: 10,
+        tax: 7,
+        tax_type: 'exclusive',
+        total: 9.63,
+      },
+      // returned and cancelled lines are not part of the receipt
+      { name: 'Returned', item_quantity: 1, item_price: 5, tax: 19, total: 5, return: true },
+    ],
+    charges: [{ name: 'Service', amount: 2, tax_amount: 0.38 }],
+    // lines 23.80 + 9.63 + charge 2.38 = 35.81, bill discount 1.00 -> 34.81,
+    // cash rounding +0.04 -> payable 34.85, paid 40 cash
+    sales_total: 34.85,
+    sales_round_off: 0.04,
+    multi_payment: { Cash: 40 },
+    ...overrides,
+  };
+}
+
+const settings = { tl: '001', tt: '2', taxGroups: { 19: 'A', 7: 'B' } };
+
+test('a sale maps to positions, discounts, payments and taxes that all add up to T', () => {
+  const now = new Date(2026, 11, 10, 20, 15, 30);
+  const { body, digest } = buildSaleTransaction(sale(), settings, { now });
+  const esr = body.Tra.ESR;
+  assert.equal(esr.D, '2026-12-10T20:15:30');
+  assert.equal(esr.TL, '001');
+  assert.equal(esr.TT, '2');
+  assert.equal(esr.TN, undefined, 'the EFR numbers receipts itself');
+  assert.equal(esr.T, '34.81');
+  assert.equal(esr.Opr, 'u1');
+  assert.equal(esr.OprN, 'Anna');
+  assert.equal(esr.TP, '4');
+
+  const pos = esr.PosA.filter((row) => row._ === 'Pos');
+  assert.deepEqual(
+    pos.map((row) => [row.PN, row.Dsc, row.TaxG, row.Amt]),
+    [
+      ['1', 'Espresso', 'A', '23.80'],
+      ['2', 'Cake', 'B', '10.70'],
+      ['3', 'Service', 'A', '2.38'],
+    ]
+  );
+  assert.equal(pos[0].Qty, '2');
+  assert.equal(pos[0].Pri, '11.90');
+  assert.equal(pos[0].SKU, 'ESP');
+  assert.equal(pos[0].IN, '4012345678901');
+  assert.equal(pos[0].Cat, 'c1');
+  assert.equal(pos[0].QtyU, undefined);
+
+  const mods = esr.PosA.filter((row) => row._ === 'Mod');
+  assert.deepEqual(
+    mods.map((row) => [row.PN, row.Amt]),
+    [
+      ['2', '-1.07'],
+      ['*', '-1.00'],
+    ]
+  );
+  assert.equal(sum(esr.PosA), cents(esr.T));
+
+  assert.deepEqual(
+    esr.PayA.map((row) => [row.PayG, row.Amt]),
+    [
+      ['cash', '40.00'],
+      ['rounding', '-0.04'],
+      ['change', '-5.15'],
+    ]
+  );
+  assert.equal(sum(esr.PayA), cents(esr.T));
+
+  assert.deepEqual(
+    esr.TaxA.map((row) => [row.TaxG, row.Prc, row.Net, row.TAmt, row.Amt]),
+    [
+      ['A', '19', '21.39', '4.06', '25.45'],
+      ['B', '7', '8.75', '0.61', '9.36'],
+    ]
+  );
+  assert.equal(sum(esr.TaxA), cents(esr.T));
+  for (const row of esr.TaxA) {
+    assert.equal(cents(row.Net) + cents(row.TAmt), cents(row.Amt));
+  }
+  assert.match(digest, /^[a-f0-9]{64}$/);
+});
+
+test('the digest ignores the time and the payment, not the content', () => {
+  const a = buildSaleTransaction(sale(), settings, { now: new Date(2026, 0, 1) }).digest;
+  const b = buildSaleTransaction(sale({ multi_payment: { Card: 34.85 } }), settings, {
+    now: new Date(2026, 5, 1),
+  }).digest;
+  const c = buildSaleTransaction(sale({ sales_total: 33.85 }), settings).digest;
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+});
+
+test('single payment, partial payment and unpaid sales', () => {
+  const single = buildSaleTransaction(
+    sale({ multi_payment: {}, payment_mode: 'UPI', sales_round_off: 0, sales_total: 34.81 }),
+    settings
+  ).body.Tra.ESR;
+  assert.deepEqual(
+    single.PayA.map((row) => [row.Dsc, row.PayG, row.Amt]),
+    [['UPI', 'mobile', '34.81']]
+  );
+
+  const partial = buildSaleTransaction(
+    sale({
+      multi_payment: [],
+      payment_mode: 'Cash',
+      payment_status: 'Partial',
+      partial_check: true,
+      partial_balance: 10,
+      sales_round_off: 0,
+      sales_total: 34.81,
+    }),
+    settings
+  ).body.Tra.ESR;
+  assert.deepEqual(
+    partial.PayA.map((row) => [row.PayG, row.Amt]),
+    [
+      ['cash', '10.00'],
+      ['open', '24.81'],
+    ]
+  );
+
+  const unpaid = buildSaleTransaction(
+    sale({
+      multi_payment: {},
+      payment_mode: '',
+      payment_status: 'Unpaid',
+      sales_round_off: 0,
+      sales_total: 34.81,
+    }),
+    settings
+  ).body.Tra.ESR;
+  assert.deepEqual(
+    unpaid.PayA.map((row) => [row.PayG, row.Amt]),
+    [['open', '34.81']]
+  );
+});
+
+test('settings decide tax groups, payment groups, test mode and company tax id', () => {
+  assert.equal(taxGroupFor(19, { 19: 'A' }), 'A');
+  assert.equal(taxGroupFor(5.5, {}), '5.5', 'without a mapping the rate itself is the group');
+  assert.equal(paymentGroupFor('Cash', {}, 'creditcard'), 'cash');
+  assert.equal(paymentGroupFor('GPay', {}, 'creditcard'), 'mobile');
+  assert.equal(paymentGroupFor('Visa', {}, 'cash'), 'creditcard');
+  assert.equal(paymentGroupFor('Credit note', {}, 'cash'), 'creditnote');
+  assert.equal(paymentGroupFor('Hauskarte', { hauskarte: 'title' }, 'cash'), 'title');
+  assert.equal(paymentGroupFor('Something', {}, 'debitcard'), 'debitcard');
+  const esr = buildSaleTransaction(sale(), { ...settings, test: true, taxId: 'ATU123' }).body.Tra
+    .ESR;
+  assert.equal(esr.Test, '1');
+  assert.equal(esr.TaxId, 'ATU123');
+});
+
+test('a sale without a single position cannot be fiscalized', () => {
+  assert.throws(
+    () => buildSaleTransaction(sale({ items: [], charges: [] }), settings),
+    /no_positions/
+  );
+});
+
+test('a void reverses every amount and references the original', () => {
+  const original = buildSaleTransaction(sale(), settings, {
+    now: new Date(2026, 11, 10, 8, 0, 0),
+  }).body;
+  const voided = buildVoidTransaction(
+    original,
+    { fn: '001/2/17', tn: '17', date: '2026-12-10T08:00:00', tl: '001', tt: '2' },
+    { now: new Date(2026, 11, 10, 9, 0, 0), reason: 'Sale deleted' }
+  ).Tra.ESR;
+  assert.equal(voided.Void, '1');
+  assert.equal(voided.D, '2026-12-10T09:00:00');
+  assert.equal(voided.RD, '2026-12-10T08:00:00');
+  assert.equal(voided.RTL, '001');
+  assert.equal(voided.RTT, '2');
+  assert.equal(voided.RTN, '17');
+  assert.equal(voided.RFN, '001/2/17');
+  assert.equal(voided.Rsn, 'Sale deleted');
+  assert.equal(voided.T, '-34.81');
+  const firstPos = voided.PosA[0];
+  assert.equal(firstPos.Amt, '-23.80');
+  assert.equal(firstPos.Qty, '-2');
+  assert.equal(firstPos.Pri, '11.90', 'unit price keeps its sign');
+  assert.equal(voided.PosA[2].Amt, '1.07', 'a discount becomes positive');
+  assert.equal(sum(voided.PosA), -cents('34.81'));
+  assert.equal(sum(voided.PayA), -cents('34.81'));
+  assert.equal(sum(voided.TaxA), -cents('34.81'));
+});
+
+test('efrDate writes local time with seconds', () => {
+  assert.equal(efrDate(new Date(2026, 0, 2, 3, 4, 5)), '2026-01-02T03:04:05');
+});

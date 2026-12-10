@@ -793,6 +793,18 @@ const saleSchema = new mongoose.Schema(
       type: Date,
     },
 
+    /*
+     * THE FISCAL REGISTRATION, when the shop fiscalizes through the efsta
+     * Fiscal Register (services/efr-fiscalization.js). Written by that
+     * service only: status (registered / pending / rejected), the fiscal
+     * number FN and receipt number TN the EFR assigned, and the signature
+     * data the receipt must print (code as QR, tags as label: value).
+     * Declared because the schema is strict - see invoice_key above.
+     */
+    efr: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+
     // The invoice this sale was recorded from (INVOICING_MODULE_DESIGN).
     // Same lesson as invoice_key: the schema is strict, so an undeclared
     // field is stripped without a word and the invoice never learns it was

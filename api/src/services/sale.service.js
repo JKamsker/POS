@@ -3293,7 +3293,9 @@ const getSalesSummaryReportsData = async ({ match, branchObjectIds }, { SaleMode
 };
 
 module.exports = {
-  processSale,
+  // Every committed Add/Edit also goes to the efsta Fiscal Register when the
+  // shop has switched it on (services/efr-fiscalization.js). Off by default.
+  processSale: require('./efr-fiscalization').withFiscalization(processSale),
   previewSale: (data, context) => processSale(data, '', 'Add', context, { preview: true }),
   getTablesWithActiveOrders,
   enrichSaleContext,

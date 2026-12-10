@@ -42,6 +42,8 @@
     "modifier_groups": "branch"
   },
   "local_only": {
+    "efr_journal": "Fiscal register send queue (register/restart/void bodies and the EFR's answers) belongs to the installation that talks to this EFR. Replaying it elsewhere would register receipts on a second fiscal terminal. The outcome is copied onto the sale as `efr` and travels with normal sales sync.",
+    "efr_settings": "The EFR address and terminal number (TL/TT) describe the fiscal register next to this till, like a printer. Another installation has its own EFR and its own terminal number.",
     "spoilage_commands": "Authoritative approval/rejection and stock execution journal belongs to the originating installation. Read-only spoilage_entries snapshots sync for reports; another till must never execute their commands. Review actions direct users to the originating cloud or till.",
     "app_brand": "White-label branding is provisioned by the tenant/build configuration, not by catalogue replication between installations.",
     "price_sheet_jobs": "Price update staging, execution leases and recovery jobs belong to the installation applying them. Updated item prices sync normally; jobs must never replay on another installation.",

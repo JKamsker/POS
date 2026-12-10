@@ -1029,6 +1029,19 @@ class SalesController extends BaseController {
         );
       }
 
+      // A paid-bill correction commits outside processSale; give the EFR the
+      // corrected receipt the same way (void + re-register when it changed).
+      if (payload.paid_bill_correction) {
+        try {
+          const efr = await require('../services/efr-fiscalization').afterSaleSaved(id, context);
+          if (efr && result.data && typeof result.data === 'object') {
+            result.data.efr = efr;
+          }
+        } catch (efrError) {
+          console.error('[efr] fiscalization after paid-bill correction failed:', efrError.message);
+        }
+      }
+
       if (auditChanges.priceChanges.length) {
         await writeSaleAudit(
           req,
@@ -1225,6 +1238,7 @@ class SalesController extends BaseController {
         Object.prototype.hasOwnProperty.call(result, 'status')
       ) {
         if (result.status === true && result.data != null) {
+          await require('../services/efr-fiscalization').decorateForPrint(result.data);
           return this.success(res, result.data, SUCCESS_MESSAGES.GET_SUCCESSFULLY);
         }
         return this.error(res, ERROR_MESSAGES.SALES_DETAILS_NOT_FOUND, 404, result);
@@ -1363,6 +1377,15 @@ class SalesController extends BaseController {
       }
 
       if (result.status === true) {
+        // A deleted sale that reached the fiscal register is voided there.
+        try {
+          await require('../services/efr-fiscalization').afterSalesDeleted(
+            deletedSales.filter(Boolean),
+            { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
+          );
+        } catch (efrError) {
+          console.error('[efr] void after sale delete failed:', efrError.message);
+        }
         await Promise.all(
           validIds.map((id, index) =>
             writeSaleAudit(req, 'delete', deletedSales[index]?.sales_id || id, 'Sale deleted', {
