@@ -2,9 +2,10 @@
  * Settings > Fiscalization (EFR) - the efsta Fiscal Register.
  *
  * Reads and writes /efr/settings, shows /efr/status (is the EFR reachable,
- * what is waiting, the last receipts) and lets a manager resend waiting
- * receipts. The server decides everything; this page only renders it.
- * See docs/EFR_FISCALIZATION.md.
+ * what is waiting, the last receipts, which country rules apply), resends
+ * waiting receipts and triggers the events a person starts on purpose
+ * (X/Z report, zero receipt, operator logout). The server decides
+ * everything; this page only renders it. See docs/EFR_FISCALIZATION.md.
  */
 PosnicPro.efrSettings = {
     _esc: function (s) {
@@ -18,10 +19,21 @@ PosnicPro.efrSettings = {
     _mapText: function (map) {
         return Object.keys(map || {}).map(function (key) { return key + '=' + map[key]; }).join(', ');
     },
+    _countries: function (list, selected) {
+        var esc = PosnicPro.efrSettings._esc;
+        var html = '<option value="">' + esc(PosnicPro.efrSettings._t('lang_efr_generic', 'Generic')) + '</option>';
+        (list || []).forEach(function (c) {
+            html += '<option value="' + esc(c.code) + '"' + (c.code === selected ? ' selected' : '') + '>' +
+                esc(c.code + ' - ' + c.name) + '</option>';
+        });
+        $('#efr_country').html(html);
+    },
     load: function () {
         PosnicPro.get({ url: 'efr/settings' }, function (response) {
             var s = (response && response.data) || {};
+            PosnicPro.efrSettings._saved = s;
             $('#efr_enabled').prop('checked', s.enabled === true);
+            $('#efr_country').val(s.country || '');
             $('#efr_url').val(s.url || '');
             $('#efr_tl').val(s.tl || '');
             $('#efr_tt').val(s.tt || '');
@@ -31,12 +43,16 @@ PosnicPro.efrSettings = {
             $('#efr_default_payment_group').val(s.default_payment_group || 'creditcard');
             $('#efr_tax_id').val(s.tax_id || '');
             $('#efr_test').prop('checked', s.test === true);
+            $('#efr_operator_tins').val(PosnicPro.efrSettings._mapText(s.operator_tins));
+            $('#efr_operator_ssns').val(PosnicPro.efrSettings._mapText(s.operator_ssns));
+            $('#efr_non_taxable_group').val(s.non_taxable_group || 'E');
         });
         PosnicPro.efrSettings.loadStatus();
     },
     save: function () {
         var body = {
             enabled: $('#efr_enabled').is(':checked'),
+            country: $('#efr_country').val(),
             url: $('#efr_url').val(),
             tl: $('#efr_tl').val(),
             tt: $('#efr_tt').val(),
@@ -45,7 +61,10 @@ PosnicPro.efrSettings = {
             payment_groups: $('#efr_payment_groups').val(),
             default_payment_group: $('#efr_default_payment_group').val(),
             tax_id: $('#efr_tax_id').val(),
-            test: $('#efr_test').is(':checked')
+            test: $('#efr_test').is(':checked'),
+            operator_tins: $('#efr_operator_tins').val(),
+            operator_ssns: $('#efr_operator_ssns').val(),
+            non_taxable_group: $('#efr_non_taxable_group').val() || 'E'
         };
         PosnicPro.put({ url: 'efr/settings', data: JSON.stringify(body) }, function (response) {
             PosnicPro.alert(response.type, response.message);
@@ -61,6 +80,17 @@ PosnicPro.efrSettings = {
         var t = PosnicPro.efrSettings._t;
         PosnicPro.get({ url: 'efr/status' }, function (response) {
             var s = (response && response.data) || {};
+            PosnicPro.efrSettings._countries(s.countries, s.country || '');
+            var p = s.profile || {};
+            var rules = [];
+            if (p.start_transaction) rules.push(t('lang_efr_rule_tse', 'TSE start at the first article'));
+            if (p.fiscal_printer) rules.push(t('lang_efr_rule_printer', 'the EFR prints the fiscal receipt on the fiscal printer'));
+            if (p.operator_tin) rules.push(t('lang_efr_rule_tin', 'operator tax number required'));
+            if (p.operator_login) rules.push(t('lang_efr_rule_login', 'operators are logged in automatically'));
+            if (p.opening_balance) rules.push(t('lang_efr_rule_opening', 'open the day with the opening balance (open the cash register)'));
+            if (p.reprint) rules.push(t('lang_efr_rule_reprint', 'reprints are registered'));
+            $('#efr_country_hint').text(s.country ? (p.name + (rules.length ? ': ' + rules.join(', ') : '')) : t('lang_efr_country_hint', 'Decides which country rules are added to every transaction.'));
+            $('#efr_logout_button').toggle(p.operator_login === true);
             var line;
             if (!s.enabled) {
                 line = t('lang_efr_off', 'Off - sales are not sent to an EFR.');
@@ -74,7 +104,7 @@ PosnicPro.efrSettings = {
             }
             $('#efr_status_text').text(line);
             var rows = (s.recent || []).map(function (r) {
-                return '<tr><td>' + esc(r.sale_number || r.sale_id) + '</td><td>' + esc(r.kind) + '</td><td>' + esc(r.state) +
+                return '<tr><td>' + esc(r.sale_number || r.sale_id || '') + '</td><td>' + esc(r.kind) + '</td><td>' + esc(r.state) +
                     (r.attempts > 1 ? ' (' + esc(r.attempts) + ')' : '') + '</td><td>' + esc(r.fn) + '</td><td>' +
                     esc([r.error_code, r.message].filter(Boolean).join(' ')) + '</td></tr>';
             }).join('');
@@ -88,5 +118,41 @@ PosnicPro.efrSettings = {
         }, function () {
             PosnicPro.alert('error', PosnicPro.efrSettings._t('lang_efr_retry_failed', 'Could not resend to the EFR.'));
         });
+    },
+    /* X/Z report, zero receipt, logout. A Z report closes the fiscal day, so it asks first. */
+    event: function (type) {
+        var t = PosnicPro.efrSettings._t;
+        var send = function () {
+            PosnicPro.post({ url: 'efr/event', data: JSON.stringify({ type: type }) }, function (response) {
+                PosnicPro.alert(response.type, response.message);
+                PosnicPro.efrSettings.loadStatus();
+            }, function (xhr) {
+                var resp = {};
+                try { resp = JSON.parse(xhr.responseText); } catch (e) { /* plain text */ }
+                PosnicPro.alert('error', resp.message || t('lang_efr_event_failed', 'Could not register the event with the EFR.'));
+            });
+        };
+        if (type !== 'z') { send(); return; }
+        swal({
+            title: t('lang_efr_z_report', 'Z report (close the day)'),
+            text: t('lang_efr_z_confirm', 'This closes the fiscal day on the EFR. Continue?'),
+            icon: 'warning',
+            buttons: true
+        }).then(function (yes) { if (yes) send(); });
     }
+};
+
+/*
+ * A receipt printed again after the sale: registered as a duplicate where
+ * the country asks for it (FR, SE - the server decides). The first print
+ * straight after saving is not a reprint; sales.js marks it.
+ */
+PosnicPro.efrSettings.afterPrint = function (saleId, data) {
+    var efr = data && data.efr;
+    if (!efr || efr.status !== 'registered') return;
+    if (PosnicPro.efrSettings._firstPrint === String(saleId)) {
+        PosnicPro.efrSettings._firstPrint = null;
+        return;
+    }
+    PosnicPro.post({ url: 'efr/reprint/' + encodeURIComponent(saleId), data: JSON.stringify({}) }, function () {}, function () {});
 };

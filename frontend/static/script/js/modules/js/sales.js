@@ -4602,7 +4602,12 @@ PosnicPro.sales.addSale = {
                     var askPrint = PosnicPro.askposnic && PosnicPro.askposnic.checkout && PosnicPro.askposnic.checkout.print === true;
                     if (PosnicPro.askposnic) PosnicPro.askposnic.checkout = null;
                     $('#ask_checkout_payment').remove();
-                    if (PosnicPro.sales.saleProcess !== 'KOT' && (PosnicPro.sales.parkedMenu.printEnabled(response.data.print) || askPrint)) {
+                    /* Where a fiscal printer is in use (IT, PL, SK, LT, HU) the EFR has
+                       already printed the fiscal receipt; a second one from Posnic
+                       would be a receipt the law does not know. */
+                    var efrPrinted = response.data.efr && response.data.efr.fiscal_printer === true;
+                    if (!efrPrinted && PosnicPro.sales.saleProcess !== 'KOT' && (PosnicPro.sales.parkedMenu.printEnabled(response.data.print) || askPrint)) {
+                        if (PosnicPro.efrSettings) { PosnicPro.efrSettings._firstPrint = String(response.data.sales_id); }
                         PosnicPro.sales.view.printSale(response.data.sales_id, 'sale');
                     }
                     if (isKotNewSale && PosnicPro.kotPrint) PosnicPro.kotPrint.afterSave(response.data.sales_id);

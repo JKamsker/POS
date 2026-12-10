@@ -1,10 +1,11 @@
 'use strict';
 
 /*
- * A POSNIC SALE, AS AN efsta SIMPLE RECEIPT (ESR).
+ * POSNIC BUSINESS EVENTS, AS efsta SIMPLE RECEIPTS (ESR).
  *
- * Pure functions: a saved sale document and the shop's EFR settings in, the
- * body of POST /register out. Nothing here talks to a database or the EFR.
+ * Pure functions: a saved sale (or a return, a cash movement, a report
+ * request) and the shop's EFR settings in, the body of POST /register out.
+ * Nothing here talks to a database or the EFR.
  *
  * The ESR is gross-based (https://docs.efsta.eu/efr/api/rule-set):
  *
@@ -28,11 +29,18 @@
  * TN (receipt number) is not sent. The EFR keeps the gapless sequence per
  * terminal itself and returns the number it assigned; Posnic's own bill
  * number may legitimately skip (an abandoned payment can reserve one).
+ *
+ * What a country adds on top (operator tax numbers, categories, the German
+ * TSE start, reasons ...) comes from services/efr-countries.js, selected by
+ * settings.country.
  */
 
 const { createHash } = require('node:crypto');
+const { countryProfile } = require('./efr-countries');
 
 const DEFAULT_PAYMENT_GROUP = 'creditcard';
+/* The tax group of money that is no turnover: pay-in, pay-out, float. */
+const DEFAULT_NON_TAXABLE_GROUP = 'E';
 
 const PAYMENT_GROUPS = Object.freeze([
   'cash',
@@ -123,6 +131,13 @@ function efrDate(value) {
   );
 }
 
+function digitsOf(settings) {
+  if (Number.isInteger(settings.currencyDigits)) {
+    return settings.currencyDigits;
+  }
+  return 2;
+}
+
 function lineQuantity(line) {
   if (line.item_quantity !== undefined && line.item_quantity !== null) {
     return num(line.item_quantity);
@@ -151,7 +166,7 @@ function undiscountedGross(line, rate, quantity, digits) {
     return null;
   }
   const taxType = String(line.tax_type || 'inclusive').toLowerCase();
-  if (taxType === 'exclusive') {
+  if (taxType === 'exclusive' || taxType === 'exc') {
     return toMinor(unit * (1 + rate / 100) * quantity, digits);
   }
   return toMinor(unit * quantity, digits);
@@ -229,17 +244,240 @@ function spread(minor, weights) {
   return shares;
 }
 
+/* "Anna=123" looked up by operator id first, then by name. */
+function lookupOperator(map, id, name) {
+  if (!map || typeof map !== 'object') {
+    return '';
+  }
+  const wanted = [String(id || ''), String(name || '')]
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean);
+  for (const [key, value] of Object.entries(map)) {
+    if (wanted.includes(String(key).trim().toLowerCase())) {
+      return clean(value, 40);
+    }
+  }
+  return '';
+}
+
+/* BE accepts only a fixed list of units. */
+function allowedUnit(unit, allowed) {
+  const text = String(unit || '')
+    .trim()
+    .toLowerCase();
+  const aliases = {
+    kg: 'kg',
+    kgs: 'kg',
+    kilogram: 'kg',
+    kilo: 'kg',
+    l: 'l',
+    ltr: 'l',
+    litre: 'l',
+    liter: 'l',
+    m: 'm',
+    meter: 'm',
+    metre: 'm',
+    h: 'h',
+    hr: 'h',
+    hour: 'h',
+    hours: 'h',
+  };
+  const mapped = aliases[text];
+  if (mapped && allowed.includes(mapped)) {
+    return mapped;
+  }
+  return allowed[0];
+}
+
+/*
+ * The head every transaction carries: when, which terminal, who.
+ * `actor` is { id, name } of the operator.
+ */
+function header(settings, actor, { now = new Date() } = {}) {
+  const profile = countryProfile(settings.country);
+  const esr = {
+    D: efrDate(now),
+    TL: clean(settings.tl, 40) || '1',
+    TT: clean(settings.tt, 40) || '1',
+  };
+  if (settings.taxId) {
+    esr.TaxId = clean(settings.taxId, 40);
+  }
+  if (settings.test) {
+    esr.Test = '1';
+  }
+  const operator = clean(actor?.id, 40);
+  const operatorName = clean(actor?.name, 80);
+  if (operator) {
+    esr.Opr = operator;
+  } else if (operatorName) {
+    esr.Opr = operatorName.slice(0, 40);
+  }
+  if (operatorName) {
+    esr.OprN = operatorName;
+  }
+  const tin = lookupOperator(settings.operatorTins, operator, operatorName);
+  if (tin) {
+    esr.OprTIN = tin;
+  }
+  if (profile.operatorSsn) {
+    const ssn = lookupOperator(settings.operatorSsns, operator, operatorName);
+    if (ssn) {
+      esr.OprSSN = ssn;
+    }
+  }
+  return esr;
+}
+
+function saleActor(sale) {
+  return {
+    id: sale.updated_by_id || sale.user_id || sale.created_by_id,
+    name: sale.user_name || sale.updated_by || sale.created_by,
+  };
+}
+
+/* One sold (or returned, with sign -1) line as a Pos, plus its line discount. */
+function linePositions(line, position, settings, profile, digits, sign, context) {
+  const quantity = lineQuantity(line);
+  const rate = num(line.tax !== undefined ? line.tax : line.tax_rate);
+  const group = taxGroupFor(rate, settings.taxGroups);
+  const chargedMinor = toMinor(line.total !== undefined ? line.total : line.total_amount, digits);
+  const fullMinor = undiscountedGross(line, rate, quantity, digits);
+  const discountMinor =
+    fullMinor !== null && fullMinor > chargedMinor ? fullMinor - chargedMinor : 0;
+  const posMinor = chargedMinor + discountMinor;
+
+  const pos = {
+    _: 'Pos',
+    PN: String(position),
+    Dsc: clean(line.name || line.item_name),
+    TaxG: group,
+    Amt: money(sign * posMinor, digits),
+    Qty: decimal(sign * quantity),
+  };
+  if (quantity > 0) {
+    pos.Pri = money(Math.round(posMinor / quantity), digits);
+  }
+  const unit = clean(line.item_unit || line.unit, 20);
+  if (profile.quantityUnits) {
+    pos.QtyU = allowedUnit(unit, profile.quantityUnits);
+  } else if (unit && unit.toLowerCase() !== 'qty') {
+    pos.QtyU = unit;
+  }
+  let sku = clean(line.item_sku || line.sku, 60);
+  if (!sku && profile.sku) {
+    sku = clean(line.item_id || line.item, 60);
+  }
+  if (sku) {
+    pos.SKU = sku;
+  }
+  const barcode = clean(line.barcode_id || line.barcode, 30);
+  if (/^\d{8,14}$/.test(barcode)) {
+    pos.IN = barcode;
+  } else if (profile.publicArticle) {
+    const fallback = sku || clean(line.item_id || line.item, 30);
+    if (fallback) {
+      pos.IN = fallback;
+    }
+  }
+  const categoryId = clean(line.category_id, 60);
+  if (categoryId) {
+    pos.Cat = categoryId;
+    pos.CatN = clean(line.category_name) || categoryId;
+  } else if (profile.category) {
+    pos.Cat = '0';
+    pos.CatN = clean(line.category_name) || 'General';
+  }
+  if (profile.registrationTime && context.registeredAt) {
+    pos.TS = context.registeredAt;
+  }
+  if (profile.positionReference && context.referenceFn) {
+    pos.RFN = context.referenceFn;
+  }
+  const rows = [pos];
+  if (discountMinor > 0) {
+    const mod = {
+      _: 'Mod',
+      PN: String(position),
+      Dsc: 'Discount',
+      Amt: money(-sign * discountMinor, digits),
+    };
+    if (profile.discountCode) {
+      mod.Cat = 'LINE';
+    }
+    rows.push(mod);
+  }
+  return { rows, group, rate, chargedMinor: sign * chargedMinor };
+}
+
+function taxLines(groups, adjustmentMinor, digits) {
+  const groupEntries = [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const shares = spread(
+    adjustmentMinor,
+    groupEntries.map(([, entry]) => Math.abs(entry.grossMinor))
+  );
+  return groupEntries.map(([group, entry], index) => {
+    const grossMinor = entry.grossMinor + shares[index];
+    const netMinor = Math.round(grossMinor / (1 + entry.rate / 100));
+    return {
+      _: 'Tax',
+      TaxG: group,
+      Prc: rateText(entry.rate),
+      Net: money(netMinor, digits),
+      TAmt: money(grossMinor - netMinor, digits),
+      Amt: money(grossMinor, digits),
+    };
+  });
+}
+
+function billAdjustment(adjustmentMinor, profile, digits) {
+  const mod = {
+    _: 'Mod',
+    PN: '*',
+    Dsc: adjustmentMinor < 0 ? 'Bill discount' : 'Bill surcharge',
+    Amt: money(adjustmentMinor, digits),
+  };
+  if (profile.discountCode) {
+    mod.Cat = adjustmentMinor < 0 ? 'BILL' : 'SURCHARGE';
+  }
+  return mod;
+}
+
+/* Country fields that describe the whole sale document. */
+function applyDocumentFields(esr, sale, profile, totalMinor) {
+  if (profile.transactionPoint && !esr.TP) {
+    esr.TP = clean(sale.table_number, 40) || clean(sale.dine_type, 40) || 'Counter';
+  }
+  if (profile.documentType) {
+    esr.DT = profile.documentType;
+  }
+  if (profile.operationType) {
+    esr.FR_OperationType = totalMinor < 0 ? 'Remboursement' : 'Vente';
+  }
+  if (profile.documentOutput) {
+    esr.DO = profile.documentOutput;
+  }
+}
+
+/* When the order was taken: D0 for the German TSE, TS for Swedish lines. */
+function orderTime(sale) {
+  return sale.order_date || sale.created_date || sale.date || null;
+}
+
 /**
  * The register body for one completed sale.
  *
  * @param {object} sale      the saved sale document
- * @param {object} settings  { tl, tt, taxId, test, taxGroups, paymentGroups,
- *                             defaultPaymentGroup, currencyDigits }
- * @param {{ now?: Date }} [options]
+ * @param {object} settings  { country, tl, tt, taxId, test, taxGroups,
+ *                             paymentGroups, defaultPaymentGroup,
+ *                             operatorTins, operatorSsns, currencyDigits }
+ * @param {{ now?: Date, tid?: string }} [options] tid: the TSE transaction
+ *   id from TraS (DE)
  * @returns {{ body: object, digest: string }}
  */
-function buildSaleTransaction(sale, settings = {}, { now = new Date() } = {}) {
-  const digits = Number.isInteger(settings.currencyDigits) ? settings.currencyDigits : 2;
+function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' } = {}) {
+  const digits = digitsOf(settings);
+  const profile = countryProfile(settings.country);
   const posA = [];
   const groups = new Map(); // TaxG -> { rate, grossMinor }
   const addToGroup = (group, rate, minor) => {
@@ -247,63 +485,20 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date() } = {}) {
     entry.grossMinor += minor;
     groups.set(group, entry);
   };
+  const ordered = orderTime(sale);
+  const context = { registeredAt: ordered ? efrDate(ordered) : efrDate(now) };
 
   let position = 0;
   let linesMinor = 0;
   for (const line of (Array.isArray(sale.items) ? sale.items : []).filter(isBillable)) {
-    const name = clean(line.name || line.item_name);
-    if (!name) {
+    if (!clean(line.name || line.item_name)) {
       continue;
     }
     position += 1;
-    const quantity = lineQuantity(line);
-    const rate = num(line.tax !== undefined ? line.tax : line.tax_rate);
-    const group = taxGroupFor(rate, settings.taxGroups);
-    const chargedMinor = toMinor(line.total !== undefined ? line.total : line.total_amount, digits);
-    const fullMinor = undiscountedGross(line, rate, quantity, digits);
-    const discountMinor =
-      fullMinor !== null && fullMinor > chargedMinor ? fullMinor - chargedMinor : 0;
-    const posMinor = chargedMinor + discountMinor;
-
-    const pos = {
-      _: 'Pos',
-      PN: String(position),
-      Dsc: name,
-      TaxG: group,
-      Amt: money(posMinor, digits),
-      Qty: decimal(quantity),
-    };
-    if (quantity > 0) {
-      pos.Pri = money(Math.round(posMinor / quantity), digits);
-    }
-    const unit = clean(line.item_unit || line.unit, 20);
-    if (unit && unit.toLowerCase() !== 'qty') {
-      pos.QtyU = unit;
-    }
-    const sku = clean(line.item_sku || line.sku, 60);
-    if (sku) {
-      pos.SKU = sku;
-    }
-    const barcode = clean(line.barcode_id || line.barcode, 30);
-    if (/^\d{8,14}$/.test(barcode)) {
-      pos.IN = barcode;
-    }
-    const categoryId = clean(line.category_id, 60);
-    if (categoryId) {
-      pos.Cat = categoryId;
-      pos.CatN = clean(line.category_name) || categoryId;
-    }
-    posA.push(pos);
-    if (discountMinor > 0) {
-      posA.push({
-        _: 'Mod',
-        PN: String(position),
-        Dsc: 'Discount',
-        Amt: money(-discountMinor, digits),
-      });
-    }
-    addToGroup(group, rate, chargedMinor);
-    linesMinor += chargedMinor;
+    const mapped = linePositions(line, position, settings, profile, digits, 1, context);
+    posA.push(...mapped.rows);
+    addToGroup(mapped.group, mapped.rate, mapped.chargedMinor);
+    linesMinor += mapped.chargedMinor;
   }
 
   // Additional charges (service charge, packing ...) are positions of their own.
@@ -317,13 +512,27 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date() } = {}) {
     const rate = netMinor ? Math.round((taxMinor / netMinor) * 10000) / 100 : 0;
     const group = taxGroupFor(rate, settings.taxGroups);
     position += 1;
-    posA.push({
+    const pos = {
       _: 'Pos',
       PN: String(position),
       Dsc: clean(charge.name) || 'Charge',
       TaxG: group,
       Amt: money(grossMinor, digits),
-    });
+    };
+    if (profile.category) {
+      pos.Cat = 'CHARGE';
+      pos.CatN = 'Charges';
+    }
+    if (profile.sku) {
+      pos.SKU = 'CHARGE';
+    }
+    if (profile.publicArticle) {
+      pos.IN = 'CHARGE';
+    }
+    if (profile.registrationTime) {
+      pos.TS = context.registeredAt;
+    }
+    posA.push(pos);
     addToGroup(group, rate, grossMinor);
     linesMinor += grossMinor;
   }
@@ -348,31 +557,9 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date() } = {}) {
   // Whatever lies between the lines and the total is a bill-level adjustment.
   const adjustmentMinor = totalMinor - linesMinor;
   if (adjustmentMinor !== 0) {
-    posA.push({
-      _: 'Mod',
-      PN: '*',
-      Dsc: adjustmentMinor < 0 ? 'Bill discount' : 'Bill surcharge',
-      Amt: money(adjustmentMinor, digits),
-    });
+    posA.push(billAdjustment(adjustmentMinor, profile, digits));
   }
-
-  const groupEntries = [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const shares = spread(
-    adjustmentMinor,
-    groupEntries.map(([, entry]) => Math.abs(entry.grossMinor))
-  );
-  const taxA = groupEntries.map(([group, entry], index) => {
-    const grossMinor = entry.grossMinor + shares[index];
-    const netMinor = Math.round(grossMinor / (1 + entry.rate / 100));
-    return {
-      _: 'Tax',
-      TaxG: group,
-      Prc: rateText(entry.rate),
-      Net: money(netMinor, digits),
-      TAmt: money(grossMinor - netMinor, digits),
-      Amt: money(grossMinor, digits),
-    };
-  });
+  const taxA = taxLines(groups, adjustmentMinor, digits);
 
   // Payments: what was tendered, then rounding, open balance or change.
   const fallback = settings.defaultPaymentGroup || DEFAULT_PAYMENT_GROUP;
@@ -419,30 +606,19 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date() } = {}) {
     payA.push({ _: 'Pay', Dsc: 'Change', PayG: 'change', Amt: money(remainderMinor, digits) });
   }
 
-  const esr = {
-    D: efrDate(now),
-    TL: clean(settings.tl, 40) || '1',
-    TT: clean(settings.tt, 40) || '1',
-    T: money(totalMinor, digits),
-  };
-  if (settings.taxId) {
-    esr.TaxId = clean(settings.taxId, 40);
-  }
-  if (settings.test) {
-    esr.Test = '1';
-  }
-  const operator = clean(sale.updated_by_id || sale.user_id || sale.created_by_id, 40);
-  if (operator) {
-    esr.Opr = operator;
-  }
-  const operatorName = clean(sale.user_name || sale.updated_by, 80);
-  if (operatorName) {
-    esr.OprN = operatorName;
-  }
+  const esr = header(settings, saleActor(sale), { now });
+  esr.T = money(totalMinor, digits);
   const table = clean(sale.table_number, 40);
   if (table) {
     esr.TP = table;
   }
+  if (profile.startTransaction) {
+    esr.D0 = efrDate(ordered || now);
+    if (tid) {
+      esr.TID = String(tid);
+    }
+  }
+  applyDocumentFields(esr, sale, profile, totalMinor);
   esr.PosA = posA;
   esr.PayA = payA;
   esr.TaxA = taxA;
@@ -452,12 +628,26 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date() } = {}) {
 
 /*
  * What makes two registrations of one sale the same receipt: the positions
- * and the total. Payment is left out on purpose - settling an open balance
- * later is its own business case, not a reason to void and re-issue.
+ * and the total. Payment, time and the TSE id are left out on purpose -
+ * settling an open balance later is its own business case, not a reason to
+ * void and re-issue.
  */
 function contentDigest(esr) {
-  const relevant = { PosA: esr.PosA, T: esr.T, TaxA: esr.TaxA };
+  const positions = (esr.PosA || []).map((row) => {
+    const { TS, ...rest } = row;
+    return rest;
+  });
+  const relevant = { PosA: positions, T: esr.T, TaxA: esr.TaxA };
   return createHash('sha256').update(JSON.stringify(relevant)).digest('hex');
+}
+
+/**
+ * DE: the start of a transaction (TraS). Sent as soon as the order exists;
+ * the answer carries the TSE transaction id (TID) the closing Tra repeats.
+ */
+function buildStartTransaction(sale, settings = {}, { now = new Date() } = {}) {
+  const esr = header(settings, saleActor(sale), { now: orderTime(sale) || now });
+  return { TraS: { ESR: esr } };
 }
 
 function negate(value) {
@@ -471,6 +661,18 @@ function negate(value) {
   return '-' + text;
 }
 
+function referenceFields(target, reference, original) {
+  target.RD = reference?.date || original?.D;
+  target.RTL = reference?.tl || original?.TL;
+  target.RTT = reference?.tt || original?.TT;
+  if (reference?.tn) {
+    target.RTN = reference.tn;
+  }
+  if (reference?.fn) {
+    target.RFN = reference.fn;
+  }
+}
+
 /**
  * The void of a registered sale: the original receipt with every amount
  * reversed (Pos.Pri keeps its sign) and a reference to what it cancels.
@@ -478,13 +680,18 @@ function negate(value) {
  * @param {object} original  the registered body ({ Tra: { ESR } })
  * @param {object} reference { fn, tn, date, tl, tt } from the EFR's answer
  */
-function buildVoidTransaction(original, reference, { now = new Date(), reason = '' } = {}) {
+function buildVoidTransaction(
+  original,
+  reference,
+  { now = new Date(), reason = '', country = '' } = {}
+) {
   const esr = original?.Tra?.ESR;
   if (!esr) {
     throw Object.assign(new Error('efr_void_without_original'), {
       code: 'efr_void_without_original',
     });
   }
+  const profile = countryProfile(country);
   const amounts = (row, keys) => {
     const copy = { ...row };
     for (const key of keys) {
@@ -501,28 +708,16 @@ function buildVoidTransaction(original, reference, { now = new Date(), reason = 
     TT: esr.TT,
     T: negate(esr.T),
   };
-  if (esr.TaxId) {
-    voided.TaxId = esr.TaxId;
+  for (const key of ['TaxId', 'Test', 'Opr', 'OprN', 'OprTIN', 'OprSSN', 'TP', 'DT', 'DO']) {
+    if (esr[key]) {
+      voided[key] = esr[key];
+    }
   }
-  if (esr.Test) {
-    voided.Test = esr.Test;
+  if (profile.operationType) {
+    voided.FR_OperationType = 'Remboursement';
   }
-  if (esr.Opr) {
-    voided.Opr = esr.Opr;
-  }
-  if (esr.OprN) {
-    voided.OprN = esr.OprN;
-  }
-  voided.RD = reference?.date || esr.D;
-  voided.RTL = reference?.tl || esr.TL;
-  voided.RTT = reference?.tt || esr.TT;
-  if (reference?.tn) {
-    voided.RTN = reference.tn;
-  }
-  if (reference?.fn) {
-    voided.RFN = reference.fn;
-  }
-  const why = clean(reason, 120);
+  referenceFields(voided, reference, esr);
+  const why = clean(profile.voidReason || reason, 120);
   if (why) {
     voided.Rsn = why;
   }
@@ -540,11 +735,166 @@ function buildVoidTransaction(original, reference, { now = new Date(), reason = 
   return { Tra: { ESR: voided } };
 }
 
+/**
+ * A return of some lines of a registered sale (Posnic's refund screen): a
+ * receipt of its own with negative positions, referencing the original.
+ *
+ * @param {object} sale     the original sale document
+ * @param {object} entry    one items_return[].returnArray of that sale
+ * @param {object} reference { fn, tn, date, tl, tt } of the original
+ */
+function buildReturnTransaction(sale, entry, reference, settings = {}, { now = new Date() } = {}) {
+  const digits = digitsOf(settings);
+  const profile = countryProfile(settings.country);
+  const lines = (Array.isArray(entry?.returnValue) ? entry.returnValue : []).filter(
+    (line) => line && lineQuantity(line) > 0 && clean(line.item_name || line.name)
+  );
+  if (!lines.length) {
+    throw Object.assign(new Error('efr_return_has_no_positions'), {
+      code: 'efr_return_has_no_positions',
+    });
+  }
+  const groups = new Map();
+  const posA = [];
+  let linesMinor = 0;
+  const context = { registeredAt: efrDate(now), referenceFn: reference?.fn || '' };
+  lines.forEach((line, index) => {
+    const mapped = linePositions(line, index + 1, settings, profile, digits, -1, context);
+    posA.push(...mapped.rows);
+    const groupEntry = groups.get(mapped.group) || { rate: mapped.rate, grossMinor: 0 };
+    groupEntry.grossMinor += mapped.chargedMinor;
+    groups.set(mapped.group, groupEntry);
+    linesMinor += mapped.chargedMinor;
+  });
+
+  const refundedMinor = toMinor(entry.itemsTotalAmount, digits);
+  const roundOffMinor = toMinor(entry.roundOff, digits);
+  const totalMinor = -(refundedMinor - roundOffMinor);
+  const adjustmentMinor = totalMinor - linesMinor;
+  if (adjustmentMinor !== 0) {
+    posA.push(billAdjustment(adjustmentMinor, profile, digits));
+  }
+
+  const firstPayment = (paymentEntries(sale) || [[sale.payment_mode || 'Cash']])[0][0];
+  const payA = [
+    {
+      _: 'Pay',
+      Dsc: clean(firstPayment, 60) || 'Refund',
+      PayG: paymentGroupFor(
+        firstPayment,
+        settings.paymentGroups,
+        settings.defaultPaymentGroup || DEFAULT_PAYMENT_GROUP
+      ),
+      Amt: money(-refundedMinor, digits),
+    },
+  ];
+  if (roundOffMinor) {
+    payA.push({ _: 'Pay', Dsc: 'Rounding', PayG: 'rounding', Amt: money(roundOffMinor, digits) });
+  }
+
+  const esr = header(settings, saleActor(sale), { now });
+  esr.T = money(totalMinor, digits);
+  referenceFields(esr, reference, null);
+  const why = clean(profile.returnReason || entry.reason || 'Return', 120);
+  esr.Rsn = why;
+  applyDocumentFields(esr, sale, profile, totalMinor);
+  esr.PosA = posA;
+  esr.PayA = payA;
+  esr.TaxA = taxLines(groups, adjustmentMinor, digits);
+  return { Tra: { ESR: esr } };
+}
+
+/**
+ * Money into or out of the drawer that is no sale: the opening float
+ * (NFS=INI), a pay-in (positive) or pay-out (negative) (NFS=PAY).
+ */
+function buildCashTransaction(
+  { kind, amount, description = '', reason = '', actor },
+  settings = {},
+  { now = new Date() } = {}
+) {
+  const digits = digitsOf(settings);
+  const minor = toMinor(amount, digits);
+  const group = clean(settings.nonTaxableGroup, 10) || DEFAULT_NON_TAXABLE_GROUP;
+  const esr = header(settings, actor, { now });
+  esr.NFS = kind === 'opening' ? 'INI' : 'PAY';
+  esr.T = money(minor, digits);
+  const label =
+    clean(description, 60) ||
+    (kind === 'opening' ? 'Opening balance' : minor < 0 ? 'Pay out' : 'Pay in');
+  if (reason) {
+    esr.Rsn = clean(reason, 40);
+  }
+  esr.PosA = [{ _: 'Pos', PN: '1', Dsc: label, TaxG: group, Amt: money(minor, digits) }];
+  esr.PayA = [{ _: 'Pay', Dsc: 'Cash', PayG: 'cash', Amt: money(minor, digits) }];
+  return { Tra: { ESR: esr } };
+}
+
+/** Z (closes the day) or X (interim) report. */
+function buildReportTransaction(type, actor, settings = {}, { now = new Date() } = {}) {
+  const esr = header(settings, actor, { now });
+  esr.NFS = type === 'X' ? 'X' : 'Z';
+  return { Tra: { ESR: esr } };
+}
+
+/** Operator login / logout (mandatory before selling in BE). */
+function buildOperatorEvent(type, actor, settings = {}, { now = new Date() } = {}) {
+  const esr = header(settings, actor, { now });
+  esr.NFS = type === 'logout' ? 'LOGOUT' : 'LOGIN';
+  return { Tra: { ESR: esr } };
+}
+
+/**
+ * A reprint of a registered receipt (NFS=DUP): the original's content,
+ * referencing its fiscal number. SE also references the fiscal code.
+ */
+function buildReprintTransaction(
+  original,
+  reference,
+  { now = new Date(), reason = 'Reprint', actor } = {}
+) {
+  const esr = original?.Tra?.ESR;
+  if (!esr) {
+    throw Object.assign(new Error('efr_reprint_without_original'), {
+      code: 'efr_reprint_without_original',
+    });
+  }
+  const { TID, D0, ...rest } = esr;
+  const dup = { ...rest, NFS: 'DUP', D: efrDate(now) };
+  if (actor && (actor.id || actor.name)) {
+    if (actor.id) {
+      dup.Opr = clean(actor.id, 40);
+    }
+    if (actor.name) {
+      dup.OprN = clean(actor.name, 80);
+    }
+  }
+  referenceFields(dup, reference, esr);
+  if (reference?.code) {
+    dup.RFiscal = String(reference.code);
+  }
+  dup.Rsn = clean(reason, 120) || 'Reprint';
+  return { Tra: { ESR: dup } };
+}
+
+/** A receipt without positions: the AT "Nullbeleg", a signed proof receipt. */
+function buildNullReceipt(actor, settings = {}, { now = new Date() } = {}) {
+  return { Tra: { ESR: header(settings, actor, { now }) } };
+}
+
 module.exports = {
   PAYMENT_GROUPS,
   DEFAULT_PAYMENT_GROUP,
+  DEFAULT_NON_TAXABLE_GROUP,
   buildSaleTransaction,
+  buildStartTransaction,
   buildVoidTransaction,
+  buildReturnTransaction,
+  buildCashTransaction,
+  buildReportTransaction,
+  buildOperatorEvent,
+  buildReprintTransaction,
+  buildNullReceipt,
   contentDigest,
   efrDate,
   paymentGroupFor,

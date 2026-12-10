@@ -232,3 +232,213 @@ test('a void reverses every amount and references the original', () => {
 test('efrDate writes local time with seconds', () => {
   assert.equal(efrDate(new Date(2026, 0, 2, 3, 4, 5)), '2026-01-02T03:04:05');
 });
+
+/* ---------------------------------------------------------------- countries */
+
+const {
+  buildReturnTransaction,
+  buildCashTransaction,
+  buildReportTransaction,
+  buildOperatorEvent,
+  buildReprintTransaction,
+  buildStartTransaction,
+  buildNullReceipt,
+} = require('../src/services/efr-receipt');
+const { COUNTRIES, countryProfile } = require('../src/services/efr-countries');
+
+const countrySettings = (country, extra = {}) => ({
+  ...settings,
+  country,
+  operatorTins: { anna: '01234567890' },
+  operatorSsns: { u1: '85073003328' },
+  ...extra,
+});
+
+test('all 17 efsta countries have a profile, anything else is generic', () => {
+  assert.deepEqual(Object.keys(COUNTRIES).sort(), [
+    'AT',
+    'BE',
+    'CZ',
+    'DE',
+    'DK',
+    'ES',
+    'FR',
+    'HR',
+    'HU',
+    'IT',
+    'LT',
+    'NO',
+    'PL',
+    'PT',
+    'SE',
+    'SI',
+    'SK',
+  ]);
+  assert.equal(countryProfile('xx').name, 'Generic');
+  assert.equal(countryProfile('de').startTransaction, true);
+});
+
+test('every country: the sale still adds up and keeps the core fields', () => {
+  for (const country of Object.keys(COUNTRIES)) {
+    const esr = buildSaleTransaction(sale(), countrySettings(country)).body.Tra.ESR;
+    assert.equal(sum(esr.PosA), cents(esr.T), country);
+    assert.equal(sum(esr.PayA), cents(esr.T), country);
+    assert.equal(sum(esr.TaxA), cents(esr.T), country);
+    assert.equal(esr.Opr, 'u1', country);
+  }
+});
+
+test('DE: D0, TID, transaction point, SKU and category are always present', () => {
+  const bare = sale({
+    table_number: '',
+    dine_type: 'Takeaway',
+    created_date: new Date(2026, 11, 10, 9, 59, 0),
+    items: [{ name: 'Tea', item_quantity: 1, item_price: 3, tax: 7, total: 3, item_id: 'i9' }],
+    charges: [],
+    sales_total: 3,
+    sales_round_off: 0,
+  });
+  const esr = buildSaleTransaction(bare, countrySettings('DE'), { tid: '292' }).body.Tra.ESR;
+  assert.equal(esr.D0, '2026-12-10T09:59:00');
+  assert.equal(esr.TID, '292');
+  assert.equal(esr.TP, 'Takeaway');
+  assert.equal(esr.PosA[0].SKU, 'i9');
+  assert.equal(esr.PosA[0].Cat, '0');
+  assert.equal(esr.PosA[0].CatN, 'General');
+  const start = buildStartTransaction(bare, countrySettings('DE')).TraS.ESR;
+  assert.equal(start.D, '2026-12-10T09:59:00');
+  assert.equal(start.TL, '001');
+});
+
+test('BE: operator TIN and SSN, IN, units from the allowed list, discount codes, ticket medium', () => {
+  const esr = buildSaleTransaction(
+    sale({
+      user_name: 'Anna',
+      items: [
+        {
+          name: 'Rice',
+          item_quantity: 2,
+          item_price: 5,
+          tax: 6,
+          total: 10,
+          item_unit: 'Kgs',
+          item_id: 'r1',
+        },
+      ],
+      charges: [],
+      sales_total: 9,
+      sales_round_off: 0,
+      multi_payment: { Cash: 9 },
+    }),
+    countrySettings('BE', { taxGroups: { 6: 'C' } })
+  ).body.Tra.ESR;
+  assert.equal(esr.OprTIN, '01234567890');
+  assert.equal(esr.OprSSN, '85073003328');
+  assert.equal(esr.DO, 'PAPER');
+  assert.equal(esr.PosA[0].QtyU, 'kg');
+  assert.equal(esr.PosA[0].IN, 'r1');
+  assert.equal(esr.PosA[0].Cat, '0');
+  const bill = esr.PosA.find((row) => row._ === 'Mod' && row.PN === '*');
+  assert.equal(bill.Cat, 'BILL');
+});
+
+test('FR: document type, operation type and reasons; SE: registration time per line', () => {
+  const fr = buildSaleTransaction(sale(), countrySettings('FR')).body;
+  assert.equal(fr.Tra.ESR.DT, 'ticket');
+  assert.equal(fr.Tra.ESR.FR_OperationType, 'Vente');
+  const voided = buildVoidTransaction(fr, { fn: '1', tn: '1' }, { country: 'FR', reason: 'x' }).Tra
+    .ESR;
+  assert.equal(voided.FR_OperationType, 'Remboursement');
+  assert.equal(voided.Rsn, 'Annulation');
+  const se = buildSaleTransaction(
+    sale({ created_date: new Date(2026, 11, 10, 9, 0, 0) }),
+    countrySettings('SE')
+  ).body.Tra.ESR;
+  assert.ok(
+    se.PosA.filter((row) => row._ === 'Pos').every((row) => row.TS === '2026-12-10T09:00:00')
+  );
+  assert.ok(se.PosA.filter((row) => row._ === 'Pos').every((row) => row.Cat && row.CatN));
+});
+
+test('HU/IT/SK: returns carry the reason code and position references', () => {
+  const entry = {
+    returnValue: [
+      { item_name: 'Espresso', item_quantity: 1, item_price: 11.9, tax: 19, total_amount: 11.9 },
+    ],
+    itemsTotalAmount: 11.9,
+    roundOff: 0,
+  };
+  const reference = { fn: '0269 0013', tn: '17', date: '2026-12-10T08:00:00', tl: '001', tt: '2' };
+  const hu = buildReturnTransaction(sale(), entry, reference, countrySettings('HU')).Tra.ESR;
+  assert.equal(hu.Rsn, 'V3');
+  assert.equal(hu.RFN, '0269 0013');
+  assert.equal(hu.RD, '2026-12-10T08:00:00');
+  assert.equal(hu.T, '-11.90');
+  assert.equal(sum(hu.PosA), -1190);
+  assert.equal(sum(hu.PayA), -1190);
+  assert.equal(sum(hu.TaxA), -1190);
+  assert.equal(hu.PosA[0].RFN, undefined);
+  const it = buildReturnTransaction(sale(), entry, reference, countrySettings('IT')).Tra.ESR;
+  assert.equal(it.PosA[0].RFN, '0269 0013');
+  assert.equal(it.PosA[0].Qty, '-1');
+  const huVoid = buildVoidTransaction(
+    buildSaleTransaction(sale(), countrySettings('HU')).body,
+    reference,
+    {
+      country: 'HU',
+      reason: 'Sale deleted',
+    }
+  ).Tra.ESR;
+  assert.equal(huVoid.Rsn, 'S0');
+});
+
+test('a return with cash rounding and a bill discount still adds up', () => {
+  const entry = {
+    returnValue: [
+      { item_name: 'A', item_quantity: 1, item_price: 10, tax: 20, total_amount: 10 },
+      { item_name: 'B', item_quantity: 2, item_price: 5, tax: 10, total_amount: 10 },
+    ],
+    itemsTotalAmount: 18.95,
+    roundOff: -0.05,
+  };
+  const esr = buildReturnTransaction(sale(), entry, { fn: '9' }, { taxGroups: {} }).Tra.ESR;
+  assert.equal(esr.T, '-19.00');
+  assert.equal(sum(esr.PosA), -1900);
+  assert.equal(sum(esr.TaxA), -1900);
+  assert.equal(sum(esr.PayA), -1900);
+});
+
+test('cash movements, reports, login, zero receipt and reprint bodies', () => {
+  const actor = { id: 'u1', name: 'Anna' };
+  const opening = buildCashTransaction(
+    { kind: 'opening', amount: 150, actor },
+    countrySettings('HU')
+  ).Tra.ESR;
+  assert.equal(opening.NFS, 'INI');
+  assert.equal(opening.T, '150.00');
+  assert.equal(opening.PosA[0].TaxG, 'E');
+  const payOut = buildCashTransaction(
+    { kind: 'pay', amount: -20, reason: '41', actor },
+    countrySettings('HU', { nonTaxableGroup: 'X' })
+  ).Tra.ESR;
+  assert.equal(payOut.NFS, 'PAY');
+  assert.equal(payOut.T, '-20.00');
+  assert.equal(payOut.Rsn, '41');
+  assert.equal(payOut.PosA[0].TaxG, 'X');
+  assert.equal(payOut.PayA[0].Amt, '-20.00');
+  assert.equal(buildReportTransaction('Z', actor, settings).Tra.ESR.NFS, 'Z');
+  assert.equal(buildReportTransaction('X', actor, settings).Tra.ESR.NFS, 'X');
+  assert.equal(buildOperatorEvent('login', actor, settings).Tra.ESR.NFS, 'LOGIN');
+  assert.equal(buildOperatorEvent('logout', actor, settings).Tra.ESR.NFS, 'LOGOUT');
+  assert.equal(buildNullReceipt(actor, settings).Tra.ESR.PosA, undefined);
+  const original = buildSaleTransaction(sale(), countrySettings('SE')).body;
+  const dup = buildReprintTransaction(original, {
+    fn: 'X:SI:001/1/1-42',
+    code: 'SIG',
+    date: '2026-12-10T08:00:00',
+  }).Tra.ESR;
+  assert.equal(dup.NFS, 'DUP');
+  assert.equal(dup.RFN, 'X:SI:001/1/1-42');
+  assert.equal(dup.RFiscal, 'SIG');
+  assert.equal(dup.T, original.Tra.ESR.T);
+});

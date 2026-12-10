@@ -130,4 +130,75 @@ router.post('/retry', async (req, res) => {
   }
 });
 
+/*
+ * Fiscal events a person triggers on purpose: X report, Z report, zero
+ * receipt (AT "Nullbeleg"), operator login/logout. Opening balance and cash
+ * in/out normally come from the cash register screens; they are accepted
+ * here too for shops that do not use Posnic's register.
+ */
+const MANUAL_EVENTS = ['x', 'z', 'null', 'login', 'logout', 'opening', 'cash_in', 'cash_out'];
+
+router.post('/event', async (req, res) => {
+  try {
+    const type = String(req.body?.type || '').toLowerCase();
+    if (!MANUAL_EVENTS.includes(type)) {
+      return fail(res, 'Unknown EFR event');
+    }
+    const reportOrCash = ['x', 'z', 'null', 'opening', 'cash_in', 'cash_out'].includes(type);
+    if (reportOrCash && req.user?.access?.sales?.write === false) {
+      return fail(res, 'Unauthorized access', 403);
+    }
+    const context = scopeOf(req);
+    if (!context) {
+      return fail(res, 'Branch context is required');
+    }
+    const user = req.user || {};
+    const outcome = await efr.recordEvent(
+      { licenseId: context.license, branchId: context.branchId },
+      {
+        type,
+        amount: req.body?.amount,
+        description: req.body?.description,
+        actor: { id: user._id, name: user.username || user.name },
+      },
+      { db: await dbOf() }
+    );
+    if (!outcome) {
+      return fail(res, 'Fiscalization (EFR) is switched off for this branch');
+    }
+    return ok(
+      res,
+      outcome,
+      outcome.status === 'registered' ? 'Registered' : 'Saved, waiting for the EFR'
+    );
+  } catch (error) {
+    console.error('[efr] event failed:', error);
+    return fail(res, 'Could not register the event with the EFR', 500);
+  }
+});
+
+/* A receipt is printed again: registered as a duplicate where the country asks (FR, SE). */
+router.post('/reprint/:saleId', async (req, res) => {
+  try {
+    if (req.user?.access?.sales?.read === false) {
+      return fail(res, 'Unauthorized access', 403);
+    }
+    const context = scopeOf(req);
+    if (!context) {
+      return fail(res, 'Branch context is required');
+    }
+    const user = req.user || {};
+    const outcome = await efr.reprint(
+      String(req.params.saleId || ''),
+      { licenseId: context.license, branchId: context.branchId },
+      { id: user._id, name: user.username || user.name },
+      { db: await dbOf(), reason: String(req.body?.reason || 'Reprint').slice(0, 120) }
+    );
+    return ok(res, outcome);
+  } catch (error) {
+    console.error('[efr] reprint failed:', error);
+    return fail(res, 'Could not register the reprint with the EFR', 500);
+  }
+});
+
 module.exports = router;

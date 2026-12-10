@@ -9,6 +9,26 @@ const { mongoRegisterDateFilter } = require('../helpers/registers.helper');
 const sessionFilterUtil = require('../utils/session-filter.util');
 const { getRequestDeviceId } = require('../utils/device-id.util');
 const { AuditService, AUDIT_EVENTS } = require('../services/audit.service');
+const efr = require('../services/efr-fiscalization');
+
+/*
+ * The cash register's day, as the fiscal register sees it (efsta EFR; off
+ * unless the shop switched it on): opening the register is the opening
+ * balance, cash in/out are pay-in/pay-out, closing it is the Z report.
+ * Run after the register change succeeded and never fails it.
+ */
+function registerEfr(controller, req, event) {
+  const user = req.user || {};
+  return efr.quietly(`register ${event.type}`, () =>
+    efr.recordEvent(
+      {
+        licenseId: controller.registerModel?.licenseId,
+        branchId: controller.registerModel?.branchId,
+      },
+      { ...event, actor: { id: user._id, name: user.username || user.name } }
+    )
+  );
+}
 
 class RegistersController extends BaseController {
   constructor() {
@@ -278,6 +298,11 @@ class RegistersController extends BaseController {
           entity_id: result.data,
           device_id: req.body.lock_device_id,
         });
+        await registerEfr(this, req, {
+          type: 'opening',
+          amount: req.body.opening_float,
+          description: 'Opening balance',
+        });
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 404, result.data);
@@ -337,6 +362,20 @@ class RegistersController extends BaseController {
             device_id: req.body.lock_device_id,
           });
         }
+        if (inAmt > 0) {
+          await registerEfr(this, req, {
+            type: 'cash_in',
+            amount: inAmt,
+            description: (req.body.in_description || '').trim(),
+          });
+        }
+        if (outAmt > 0) {
+          await registerEfr(this, req, {
+            type: 'cash_out',
+            amount: outAmt,
+            description: (req.body.out_description || '').trim(),
+          });
+        }
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 400, result.data);
@@ -387,6 +426,7 @@ class RegistersController extends BaseController {
             over_short: result.data?.over_short,
           },
         });
+        await registerEfr(this, req, { type: 'z' });
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 404, result.data);

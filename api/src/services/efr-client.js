@@ -83,7 +83,9 @@ function text(value) {
  * Label and Value). Anything else in Fis is kept as-is for later use.
  */
 function parseTraC(payload) {
-  const trac = payload && typeof payload === 'object' ? payload.TraC || payload : null;
+  // TraC answers a Tra; TraSC answers the German start of a transaction (TraS).
+  const trac =
+    payload && typeof payload === 'object' ? payload.TraC || payload.TraSC || payload : null;
   const result = trac && typeof trac.Result === 'object' ? trac.Result : null;
   if (!result || !result.RC) {
     return null;
@@ -100,11 +102,14 @@ function parseTraC(payload) {
     userMessage: text(result.UserMessage),
     warnings,
     sq: text(trac.SQ),
-    fn: text(esr.FN),
+    // Fiscal-printer countries (IT) return the fiscal number in Fis.FN.
+    fn: text(esr.FN || fis?.FN),
     tn: text(esr.TN),
     date: text(esr.D),
     fis: fis
       ? {
+          tid: text(fis.TID),
+          startDate: text(fis.StartD),
           code: text(fis.Code),
           tags: asArray(fis.Tag).map((tag) => ({
             name: text(tag.Name),

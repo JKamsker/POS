@@ -53,6 +53,15 @@ before(async () => {
           TraC: { Result: { RC: 'BAD', UserMessage: 'invalid transaction data' } },
         });
       }
+      if (body && body.TraS) {
+        efrState.tid = (efrState.tid || 100) + 1;
+        return send(200, {
+          TraSC: {
+            Result: { RC: 'OK' },
+            Fis: { TID: String(efrState.tid), StartD: body.TraS.ESR.D },
+          },
+        });
+      }
       efrState.tn += 1;
       const tn = String(efrState.tn);
       return send(200, {
@@ -339,4 +348,171 @@ test('settings are validated and the status reports the EFR', async () => {
   assert.equal(status.enabled, true);
   assert.equal(status.efr.reachable, true);
   assert.equal(status.pending, 0);
+});
+
+/* ------------------------------------------------------------- countries */
+
+const registers = () =>
+  efrState.calls.filter((call) => call.path === '/register' || call.path === '/restart');
+
+test('DE: a table order starts its TSE transaction when ordered and closes it with the same TID', async () => {
+  const context = newScope();
+  await enable(context, { country: 'DE' });
+  const order = await insertSale(context, {
+    sale_process: 'KOT',
+    payment_status: 'Unpaid',
+    table_number: '7',
+    created_date: new Date(2026, 11, 10, 12, 0, 0),
+  });
+  assert.equal(await efr.afterSaleSaved(String(order._id), context, { db }), null);
+  const start = registers()[0].body;
+  assert.ok(start.TraS, 'TraS is sent while the table is still eating');
+  assert.equal(start.TraS.ESR.D, '2026-12-10T12:00:00');
+
+  efrState.calls = [];
+  await db.collection('sales').updateOne({ _id: order._id }, { $set: { payment_status: 'Paid' } });
+  const closed = await efr.afterSaleSaved(String(order._id), context, { db });
+  assert.equal(closed.status, 'registered');
+  assert.equal(registers().length, 1, 'no second TraS for the same order');
+  const tra = registers()[0].body.Tra.ESR;
+  assert.equal(tra.TID, String(efrState.tid));
+  assert.equal(tra.D0, '2026-12-10T12:00:00');
+  assert.equal(tra.TP, '7');
+  assert.equal(closed.tid, String(efrState.tid));
+
+  // Deleting it is a void, and in Germany a void is a TSE transaction of its own.
+  efrState.calls = [];
+  await efr.afterSalesDeleted([{ _id: order._id }], context, { db });
+  assert.ok(registers()[0].body.TraS);
+  assert.equal(registers()[1].body.Tra.ESR.Void, '1');
+  assert.equal(registers()[1].body.Tra.ESR.TID, String(efrState.tid));
+});
+
+test('a return is registered once, referencing the sale, and noted on it', async () => {
+  const context = newScope();
+  await enable(context, { country: 'HU' });
+  const sale = await insertSale(context);
+  const registered = await efr.afterSaleSaved(String(sale._id), context, { db });
+  const entry = {
+    returnObjId: new ObjectId(),
+    returnId: 'RFS1',
+    returnValue: [
+      { item_name: 'Tea', item_quantity: 1, item_price: 3.5, tax: 10, total_amount: 3.5 },
+    ],
+    itemsTotalAmount: 3.5,
+    roundOff: 0,
+  };
+  await db
+    .collection('sales')
+    .updateOne({ _id: sale._id }, { $push: { items_return: { returnArray: entry } } });
+
+  efrState.calls = [];
+  const returned = await efr.afterSaleReturned(String(sale._id), context, { db });
+  assert.equal(returned.status, 'registered');
+  const body = registers()[0].body.Tra.ESR;
+  assert.equal(body.RFN, registered.fn);
+  assert.equal(body.Rsn, 'V3');
+  assert.equal(body.T, '-3.50');
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.equal(stored.efr_returns[String(entry.returnObjId)].status, 'registered');
+
+  efrState.calls = [];
+  await efr.afterSaleReturned(String(sale._id), context, { db });
+  assert.equal(registers().length, 0, 'the same return is not sent twice');
+});
+
+test('HU: opening balance, pay-in, pay-out and Z report from the cash register', async () => {
+  const context = newScope();
+  await enable(context, { country: 'HU' });
+  const actor = { id: 'u1', name: 'Anna' };
+  await efr.recordEvent(context, { type: 'opening', amount: '150', actor }, { db });
+  await efr.recordEvent(context, { type: 'cash_in', amount: 20, actor }, { db });
+  await efr.recordEvent(
+    context,
+    { type: 'cash_out', amount: 5, description: 'Milk', actor },
+    { db }
+  );
+  const z = await efr.recordEvent(context, { type: 'z', actor }, { db });
+  assert.equal(z.status, 'registered');
+  const sent = registers().map((call) => call.body.Tra.ESR);
+  assert.deepEqual(
+    sent.map((esr) => [esr.NFS, esr.T, esr.Rsn]),
+    [
+      ['INI', '150.00', undefined],
+      ['PAY', '20.00', '08'],
+      ['PAY', '-5.00', '41'],
+      ['Z', undefined, undefined],
+    ]
+  );
+  assert.equal(sent[2].PosA[0].Dsc, 'Milk');
+  assert.equal(await efr.recordEvent(context, { type: 'cash_in', amount: 0, actor }, { db }), null);
+  await assert.rejects(efr.recordEvent(context, { type: 'nonsense' }, { db }), /Unknown EFR event/);
+});
+
+test('BE: an operator is logged in before their first transaction, and again after a logout', async () => {
+  const context = newScope();
+  await enable(context, { country: 'BE', operator_tins: 'Anna=12345678901' });
+  await efr.afterSaleSaved(String((await insertSale(context))._id), context, { db });
+  await efr.afterSaleSaved(
+    String((await insertSale(context, { sales_id: 'INV-2' }))._id),
+    context,
+    { db }
+  );
+  let kinds = registers().map((call) => call.body.Tra.ESR.NFS || 'sale');
+  assert.deepEqual(kinds, ['LOGIN', 'sale', 'sale']);
+  assert.equal(registers()[1].body.Tra.ESR.OprTIN, '12345678901');
+
+  efrState.calls = [];
+  await efr.recordEvent(context, { type: 'logout', actor: { name: 'Anna' } }, { db });
+  await efr.afterSaleSaved(
+    String((await insertSale(context, { sales_id: 'INV-3' }))._id),
+    context,
+    { db }
+  );
+  kinds = registers().map((call) => call.body.Tra.ESR.NFS || 'sale');
+  assert.deepEqual(kinds, ['LOGOUT', 'LOGIN', 'sale']);
+});
+
+test('FR registers a reprint as a duplicate; AT has nothing to register', async () => {
+  const fr = newScope();
+  await enable(fr, { country: 'FR' });
+  const sale = await insertSale(fr);
+  const original = await efr.afterSaleSaved(String(sale._id), fr, { db });
+  efrState.calls = [];
+  const dup = await efr.reprint(String(sale._id), fr, { id: 'u2', name: 'Ben' }, { db });
+  assert.equal(dup.status, 'registered');
+  const body = registers()[0].body.Tra.ESR;
+  assert.equal(body.NFS, 'DUP');
+  assert.equal(body.RFN, original.fn);
+  assert.equal(body.OprN, 'Ben');
+
+  const at = newScope();
+  await enable(at, { country: 'AT' });
+  const atSale = await insertSale(at);
+  await efr.afterSaleSaved(String(atSale._id), at, { db });
+  efrState.calls = [];
+  assert.equal(await efr.reprint(String(atSale._id), at, null, { db }), null);
+  assert.equal(registers().length, 0);
+});
+
+test('IT: the sale is marked as printed by the fiscal printer; settings reject unknown countries', async () => {
+  const context = newScope();
+  const scope = await enable(context, { country: 'IT' });
+  const sale = await insertSale(context);
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.equal(stored.efr.fiscal_printer, true);
+  await assert.rejects(efr.writeSettings(db, scope, { country: 'US' }), /Unknown EFR country/);
+  const status = await efr.status(db, scope);
+  assert.equal(status.country, 'IT');
+  assert.equal(status.profile.fiscal_printer, true);
+  assert.equal(status.countries.length, 17);
+});
+
+test('events do nothing while the EFR is off', async () => {
+  const context = newScope();
+  assert.equal(await efr.recordEvent(context, { type: 'z' }, { db }), null);
+  assert.equal(await efr.reprint('x', context, null, { db }), null);
+  assert.equal(await efr.afterSaleReturned('x', context, { db }), null);
+  assert.equal(registers().length, 0);
 });

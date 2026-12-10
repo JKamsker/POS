@@ -6095,6 +6095,19 @@ class SalesController extends BaseController {
           }
         );
 
+        // The return is its own fiscal receipt, referencing the original sale.
+        const efrReturn = await require('../services/efr-fiscalization').quietly(
+          'return after refund',
+          () =>
+            require('../services/efr-fiscalization').afterSaleReturned(
+              data.id || data.sale_id || data.sales_document_id || data.sales_id,
+              { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
+            )
+        );
+        if (efrReturn && result.data && typeof result.data === 'object') {
+          result.data.efr = efrReturn;
+        }
+
         return this.success(res, result.data, SUCCESS_MESSAGES.RETURN_SALES_UPDATED_SUCCESSFULLY);
       } else {
         return this.error(res, result.message, result.statusCode || 404);

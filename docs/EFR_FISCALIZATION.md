@@ -31,7 +31,38 @@ A sale counts as finished unless it is a held bill (`sale_process: Hold`) or a t
 - `T` is the total before cash rounding. `TN` is not sent: the EFR keeps the gapless receipt sequence itself and its number is stored.
 - Tax groups map to rates through the settings (for example `20=A, 10=B`), because the EFR profile decides which letter means which rate. A rate without a mapping is sent as the rate itself.
 
-Sample sale and void bodies pass the efsta register-payload validator (EFR OpenAPI specification). Country-specific mandatory fields (for example DE: `TID`/`TraS`, `D0`, `Dev`) are not filled yet; see "Not done yet" below.
+Sample sale, void and return bodies for every country pass the efsta register-payload validator (EFR OpenAPI specification).
+
+## Countries (efr-countries.js)
+
+Settings › Fiscalization has a country select with all 17 efsta countries (AT, BE, CZ, DE, DK, ES, FR, HR, HU, IT, LT, NO, PL, PT, SE, SI, SK). Empty means generic: only the fields every country needs. The country profile adds what the country guides and the OpenAPI `x-efr-mandatory-countries` annotations require:
+
+| Country | What Posnic adds |
+|---------|------------------|
+| DE | `TraS` when the first article is ordered (table orders) or right before the receipt, `TID` and `D0` on the closing `Tra`, `TP` (table, order type or "Counter"), `SKU`, `Cat`/`CatN` on every line. A void is its own TSE transaction. |
+| BE | `OprTIN`, `OprSSN` per operator, `IN`, `Cat`/`CatN`, `QtyU` limited to pc/kg/m/l/h, discount category on `Mod` lines, `DO=PAPER`. An operator is logged in (`NFS=LOGIN`) before their first transaction; "Log my operator out" sends `LOGOUT`. |
+| HR, SI | `OprTIN` per operator. |
+| FR | `DT`, `FR_OperationType` (Vente / Remboursement), reason on voids and returns, reprints registered as `NFS=DUP`. |
+| SE | `IN`, `Cat`/`CatN`, `TS` per line, reprints registered as `NFS=DUP`. |
+| HU | Reason codes (void S0, return V3, pay-in 08, pay-out 41), opening balance `NFS=INI` when the cash register is opened, fiscal printer. |
+| IT, SK | Fiscal printer; returns reference the original on each line (`Pos.RFN`). |
+| PL, LT | Fiscal printer. |
+| NO, PT | Reasons on voids and returns; NO also categories. |
+| CZ | Location and terminal numbers are ASCII only (the settings check enforces it for every country). |
+| AT, DK, ES | Core fields; DK adds categories. AT can send a zero receipt ("Nullbeleg") from the settings page. |
+
+In fiscal-printer countries (IT, PL, SK, LT, HU) the EFR prints the fiscal receipt. The sale is marked `efr.fiscal_printer`, Posnic skips its own automatic receipt, and a receipt printed later from history says it is not the fiscal receipt. The client waits at least 60 s there.
+
+## Other fiscal events
+
+| Posnic action | EFR transaction |
+|---------------|-----------------|
+| Refund screen (`POST /sales/return`) | Return with negative lines referencing the original (`RFN`, `RD`, `RTL/RTT/RTN`), stored as `sales.efr_returns.<return id>` |
+| Open cash register | Opening balance `NFS=INI` (needed in HU, harmless elsewhere) |
+| Cash in / cash out | `NFS=PAY` with the non-taxable tax group (default `E`) |
+| Close cash register | Z report |
+| Settings: X report, Z report, Zero receipt, Log my operator out | `NFS=X`, `Z`, empty receipt, `LOGOUT` (`POST /api/efr/event`) |
+| Printing a sale again (FR, SE) | `NFS=DUP` (`POST /api/efr/reprint/:saleId`) |
 
 ## Error handling (efr-fiscal-journal.js)
 
@@ -47,7 +78,7 @@ Each journal row is written before its request and counts its attempt before sen
 
 ## Settings and sync
 
-- `GET/PUT /api/efr/settings` (writing needs an owner-class account), `GET /api/efr/status`, `POST /api/efr/retry`.
+- `GET/PUT /api/efr/settings` (writing needs an owner-class account), `GET /api/efr/status`, `POST /api/efr/retry`, `POST /api/efr/event`, `POST /api/efr/reprint/:saleId`.
 - `efr_settings` and `efr_journal` are **local-only** (`api/src/sync/collections.json`). The EFR address and terminal number belong to the till next to that EFR, like a printer, and replaying the journal on another installation would register receipts on a second fiscal terminal.
 - The outcome is stored on the sale as `efr`, which travels with normal sales sync. Other tills and the cloud therefore see the fiscal number read-only.
 - The settings page is under Manage › Fiscalization (EFR) and registered in universal search (aliases EFR, efsta, TSE, fiscal register ...).
@@ -58,12 +89,12 @@ Each journal row is written before its request and counts its attempt before sen
 node --test api/tests/efr-client.node.cjs api/tests/efr-receipt.node.cjs api/tests/efr-fiscalization.integration.cjs
 ```
 
-These 22 tests use a real temporary MongoDB and a mock EFR on a local port. They cover registering, offline with `/restart`, ordering, `BAD`, correction (void plus new registration), delete (void), a void waiting on or dropped with its registration, the sweep, settings validation, and that nothing happens while the feature is off. The sale service unit suite (178 tests) still passes.
+These 37 tests use a real temporary MongoDB and a mock EFR on a local port (including `TraS`/`TraSC`). They cover registering, offline with `/restart`, ordering, `BAD`, correction (void plus new registration), delete (void), a void waiting on or dropped with its registration, the sweep, settings validation, that nothing happens while the feature is off, and per country: the German TSE start for table orders and voids, returns (HU), opening balance, pay-in/out and Z report (HU), automatic login and logout (BE), reprints (FR, and none in AT), the fiscal-printer flag (IT), and that every country's sale still adds up. The sale service and register/sales controller unit suites (447 tests) still pass.
 
 ## Not done yet
 
-- Real EFR and country acceptance tests. Country rules are in [Country Specific Business Cases](https://docs.efsta.eu/efr/api/country-specific).
-- DE (TSE): `TraS` at transaction start with `TID`, `D0`, and `Dev` for input devices.
-- Returns/refunds of single lines (currently only full voids), settling an open balance later (`payOpenBalance`), Z/X reports, cash-in/out (`NF=PAYIN/PAYOUT`), cashier login/logout.
+- Acceptance against a real EFR per country. The validator still warns about fields Posnic has no data for: DE `Dev`, `VouN`, `DE_AGENTUR_ID` (only for vouchers and agency sales), FR/SE resume fields (`ResumeFN`, `Resume`), FR line references on corrections (`RPN`, `RDsc` ...), and `DO` on fiscal documents in FR/HU/IT/SE (the spec lists it for non-fiscal documents).
+- Settling an open balance later (`payOpenBalance`), training mode per operator, and FR/SE "resume" of an interrupted receipt.
 - Sending `Cfg` (company, location, terminal) from Posnic. Today it is configured in the EFR or the efsta portal.
+- Translations: German is filled; the other language packs get the new keys through the usual translation run (`scripts/translate-app.py`).
 - Multiple API processes on one installation serialize per process only.

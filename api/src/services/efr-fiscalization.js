@@ -4,9 +4,13 @@
  * FISCALIZATION THROUGH THE efsta FISCAL REGISTER - the part the rest of
  * Posnic calls.
  *
- *   afterSaleSaved(saleId, context)    a sale was added or edited
- *   afterSalesDeleted(sales, context)  sales were deleted (voided)
- *   retry(context)                     resend what is waiting
+ *   afterSaleSaved(saleId, context)       a sale was added or edited
+ *   afterSalesDeleted(sales, context)     sales were deleted (voided)
+ *   afterSaleReturned(saleId, context)    lines of a sale were returned
+ *   recordEvent(context, event)           opening balance, pay-in/out, Z/X
+ *                                         report, login/logout, zero receipt
+ *   reprint(saleId, context, actor)       a receipt is printed again (FR, SE)
+ *   retry(db, scope)                      resend what is waiting
  *
  * OFF UNTIL THE SHOP TURNS IT ON (AGENTS.md, Optional features). With no
  * settings row, or `enabled` false, every call returns null and touches
@@ -19,6 +23,11 @@
  * the caller so the till can tell the cashier, and retried in the
  * background.
  *
+ * THE COUNTRY decides which extra fields and procedures apply (see
+ * services/efr-countries.js): the German TSE start, operator tax numbers in
+ * Belgium, Croatia and Slovenia, reprint registration in France and Sweden,
+ * fiscal printers in Italy, Poland, Slovakia, Lithuania and Hungary ...
+ *
  * Settings live in `efr_settings`, one row per shop branch, local-only: the
  * EFR runs on (or next to) the till, so its address and terminal number are
  * facts about this installation, like a printer.
@@ -30,14 +39,18 @@ const {
   DEFAULT_TIMEOUT_MS,
   normalizeBaseUrl,
 } = require('./efr-client');
-const { PAYMENT_GROUPS, DEFAULT_PAYMENT_GROUP } = require('./efr-receipt');
+const receipt = require('./efr-receipt');
+const { COUNTRIES, countryProfile } = require('./efr-countries');
 const journal = require('./efr-fiscal-journal');
+
+const { PAYMENT_GROUPS, DEFAULT_PAYMENT_GROUP, DEFAULT_NON_TAXABLE_GROUP } = receipt;
 
 const SETTINGS = 'efr_settings';
 const RETRY_INTERVAL_MS = 60 * 1000;
 
 const DEFAULTS = Object.freeze({
   enabled: false,
+  country: '',
   url: DEFAULT_URL,
   timeout_ms: DEFAULT_TIMEOUT_MS,
   tl: '1',
@@ -47,6 +60,9 @@ const DEFAULTS = Object.freeze({
   tax_groups: {},
   payment_groups: {},
   default_payment_group: DEFAULT_PAYMENT_GROUP,
+  non_taxable_group: DEFAULT_NON_TAXABLE_GROUP,
+  operator_tins: {},
+  operator_ssns: {},
 });
 
 function isTrue(value) {
@@ -97,6 +113,13 @@ function validationError(message) {
   return Object.assign(new Error(message), { code: 'efr_settings_invalid', status: 400 });
 }
 
+function identifier(value) {
+  if (/^[A-Za-z0-9 ./-]{1,40}$/.test(value)) {
+    return value;
+  }
+  return '';
+}
+
 /** Clean, validated settings from a form or API body. Throws on bad input. */
 function normalizeSettings(input = {}, previous = DEFAULTS) {
   const merged = { ...DEFAULTS, ...previous, ...input };
@@ -104,6 +127,12 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
   const timeout = Number(merged.timeout_ms);
   if (!Number.isFinite(timeout) || timeout < 1000 || timeout > 120000) {
     throw validationError('EFR timeout must be between 1000 and 120000 ms');
+  }
+  const country = String(merged.country || '')
+    .trim()
+    .toUpperCase();
+  if (country && !COUNTRIES[country]) {
+    throw validationError('Unknown EFR country');
   }
   const tl = String(merged.tl ?? '').trim();
   const tt = String(merged.tt ?? '').trim();
@@ -117,8 +146,13 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
   if (!PAYMENT_GROUPS.includes(defaultGroup)) {
     throw validationError('Unknown default payment group');
   }
+  const nonTaxable = String(merged.non_taxable_group || DEFAULT_NON_TAXABLE_GROUP).trim();
+  if (!/^[A-Za-z0-9]{1,10}$/.test(nonTaxable)) {
+    throw validationError('Tax group for pay-in/out must be letters or digits');
+  }
   return {
     enabled: isTrue(merged.enabled),
+    country,
     url,
     timeout_ms: Math.round(timeout),
     tl,
@@ -134,6 +168,9 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
       PAYMENT_GROUPS.includes(group) ? group : ''
     ),
     default_payment_group: defaultGroup,
+    non_taxable_group: nonTaxable,
+    operator_tins: parseMap(merged.operator_tins, identifier),
+    operator_ssns: parseMap(merged.operator_ssns, identifier),
   };
 }
 
@@ -177,6 +214,7 @@ async function writeSettings(db, scope, input, { userId = '' } = {}) {
 function receiptSettings(settings, branch = {}) {
   const digits = require('../utils/currency').policy(branch || {}).currencyDigits;
   return {
+    country: settings.country,
     tl: settings.tl,
     tt: settings.tt,
     taxId: settings.tax_id,
@@ -184,8 +222,16 @@ function receiptSettings(settings, branch = {}) {
     taxGroups: settings.tax_groups,
     paymentGroups: settings.payment_groups,
     defaultPaymentGroup: settings.default_payment_group,
+    nonTaxableGroup: settings.non_taxable_group,
+    operatorTins: settings.operator_tins,
+    operatorSsns: settings.operator_ssns,
     currencyDigits: digits,
   };
+}
+
+/* Fiscal printers can need 30 s and more; never wait less than the country needs. */
+function effectiveTimeout(settings) {
+  return Math.max(Number(settings.timeout_ms) || 0, countryProfile(settings.country).timeoutMs);
 }
 
 /*
@@ -240,15 +286,31 @@ function remember(db, scope, settings) {
   }
 }
 
-async function writeSnapshots(db, rows) {
+function saleFilter(saleId) {
+  const { ObjectId } = require('mongodb');
+  if (ObjectId.isValid(String(saleId))) {
+    return { _id: new ObjectId(String(saleId)) };
+  }
+  return { _id: saleId };
+}
+
+async function writeSnapshots(db, rows, settings) {
+  const fiscalPrinter = countryProfile(settings.country).fiscalPrinter;
   for (const row of rows) {
-    if (row.kind !== 'sale') {
+    if (!row.sale_id) {
       continue;
     }
-    const filter = require('mongodb').ObjectId.isValid(row.sale_id)
-      ? { _id: new (require('mongodb').ObjectId)(row.sale_id) }
-      : { _id: row.sale_id };
-    await db.collection('sales').updateOne(filter, { $set: { efr: journal.saleSnapshot(row) } });
+    const snapshot = journal.saleSnapshot(row);
+    if (row.kind === 'sale') {
+      if (fiscalPrinter) {
+        snapshot.fiscal_printer = true;
+      }
+      await db.collection('sales').updateOne(saleFilter(row.sale_id), { $set: { efr: snapshot } });
+    } else if (row.kind === 'return' && row.return_id) {
+      await db.collection('sales').updateOne(saleFilter(row.sale_id), {
+        $set: { [`efr_returns.${row.return_id}`]: snapshot },
+      });
+    }
   }
 }
 
@@ -305,9 +367,9 @@ async function markUnconvertible(db, sale, error) {
 }
 
 async function drainScope(db, scope, settings) {
-  const client = createEfrClient({ url: settings.url, timeoutMs: settings.timeout_ms });
+  const client = createEfrClient({ url: settings.url, timeoutMs: effectiveTimeout(settings) });
   const touched = await journal.drain(db, scope, client);
-  await writeSnapshots(db, touched);
+  await writeSnapshots(db, touched, settings);
   return touched;
 }
 
@@ -323,9 +385,7 @@ async function retryScope(db, scope) {
 }
 
 async function loadSale(db, saleId) {
-  const { ObjectId } = require('mongodb');
-  const id = ObjectId.isValid(String(saleId)) ? new ObjectId(String(saleId)) : saleId;
-  return db.collection('sales').findOne({ _id: id });
+  return db.collection('sales').findOne(saleFilter(saleId));
 }
 
 async function loadBranch(db, scope) {
@@ -336,66 +396,233 @@ async function loadBranch(db, scope) {
   return (await db.collection('branches').findOne({ _id: new ObjectId(scope.branchId) })) || {};
 }
 
+/*
+ * Everything public below starts the same way: which shop branch, is the EFR
+ * on there, and then one task at a time. Returns `fallback` when it is off.
+ */
+async function whenEnabled(context, givenDb, fallback, task) {
+  const scope = scopeOf(context);
+  if (!scope) {
+    return fallback;
+  }
+  const db = givenDb || (await require('../models/base.model').getDb());
+  const settings = await readSettings(db, scope);
+  if (!settings.enabled) {
+    return fallback;
+  }
+  remember(db, scope, settings);
+  return serialized(scope, () => task({ db, scope, settings }));
+}
+
+function snapshotOf(row, touched) {
+  const mine = touched.filter((entry) => entry._id === row._id).pop();
+  return { snapshot: journal.saleSnapshot(mine || row), sent: Boolean(mine) };
+}
+
 /**
  * A sale was added or edited. Registers it (or its correction) when the shop
- * fiscalizes and the sale is finished.
+ * fiscalizes and the sale is finished. In Germany an order that is still
+ * being served starts its TSE transaction here.
  *
  * @returns {Promise<object|null>} the sale's `efr` snapshot, or null when
  *   fiscalization is off or the sale is not finished yet
  */
 async function afterSaleSaved(saleId, context = {}, { db: givenDb } = {}) {
-  const scope = scopeOf(context);
-  if (!scope || !saleId) {
+  if (!saleId) {
     return null;
   }
-  const db = givenDb || (await require('../models/base.model').getDb());
-  const settings = await readSettings(db, scope);
-  if (!settings.enabled) {
-    return null;
-  }
-  remember(db, scope, settings);
-  return serialized(scope, async () => {
+  return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
     const sale = await loadSale(db, saleId);
-    if (!isCompleted(sale)) {
+    if (!sale) {
       return null;
     }
     const branch = context.branchSettings || (await loadBranch(db, scope));
+    if (!isCompleted(sale)) {
+      if (countryProfile(settings.country).startTransaction && sale.items?.length) {
+        await journal.queueStart(db, scope, sale, receiptSettings(settings, branch));
+        await drainScope(db, scope, settings);
+      }
+      return null;
+    }
+    const prepared = receiptSettings(settings, branch);
     let row;
     try {
-      row = await journal.queueSale(db, scope, sale, receiptSettings(settings, branch));
+      await ensureLoggedIn(db, scope, prepared, saleActor(sale));
+      row = await journal.queueSale(db, scope, sale, prepared);
     } catch (error) {
       return markUnconvertible(db, sale, error);
     }
     await sweep(db, scope, settings, branch);
     const touched = await drainScope(db, scope, settings);
-    const mine = touched.filter((entry) => entry._id === row._id).pop();
-    const snapshot = journal.saleSnapshot(mine || row);
-    if (!mine) {
+    const { snapshot, sent } = snapshotOf(row, touched);
+    if (!sent) {
       await db.collection('sales').updateOne({ _id: sale._id }, { $set: { efr: snapshot } });
     }
     return snapshot;
   });
 }
 
+function saleActor(sale) {
+  return {
+    id: sale.updated_by_id || sale.user_id || sale.created_by_id,
+    name: sale.user_name || sale.updated_by || sale.created_by,
+  };
+}
+
+/*
+ * BE: the fiscal data module only signs for an operator who is logged in.
+ * Rather than relying on every way into Posnic to remember that, the first
+ * transaction of an operator who is not logged in logs them in first.
+ */
+async function ensureLoggedIn(db, scope, prepared, actor) {
+  if (!countryProfile(prepared.country).operatorLogin) {
+    return null;
+  }
+  const body = receipt.buildOperatorEvent('login', actor, prepared);
+  const operator = body.Tra.ESR.Opr;
+  if (!operator) {
+    return null;
+  }
+  const last = await journal.lastOperatorEvent(db, scope, operator);
+  if (last && last.label === 'login') {
+    return last;
+  }
+  return journal.queueEvent(db, scope, { label: 'login', body, settings: prepared });
+}
+
 /** Sales were deleted: void every one that was registered. */
 async function afterSalesDeleted(sales, context = {}, { db: givenDb } = {}) {
-  const scope = scopeOf(context);
-  if (!scope || !Array.isArray(sales) || !sales.length) {
+  if (!Array.isArray(sales) || !sales.length) {
     return [];
   }
-  const db = givenDb || (await require('../models/base.model').getDb());
-  const settings = await readSettings(db, scope);
-  if (!settings.enabled) {
-    return [];
-  }
-  remember(db, scope, settings);
-  return serialized(scope, async () => {
+  return whenEnabled(context, givenDb, [], async ({ db, scope, settings }) => {
+    const branch = await loadBranch(db, scope);
     for (const sale of sales) {
       if (sale && sale._id) {
-        await journal.queueVoid(db, scope, String(sale._id));
+        await journal.queueVoid(db, scope, String(sale._id), {
+          settings: receiptSettings(settings, branch),
+        });
       }
     }
     return drainScope(db, scope, settings);
+  });
+}
+
+/**
+ * Lines of a sale were returned (Posnic's refund screen). Every return the
+ * sale carries is queued once; one that is already queued is left alone.
+ *
+ * @returns the `efr` snapshot of the newest return, or null
+ */
+async function afterSaleReturned(saleId, context = {}, { db: givenDb } = {}) {
+  return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
+    const sale = await loadSale(db, saleId);
+    const entries = (Array.isArray(sale?.items_return) ? sale.items_return : [])
+      .map((entry) => entry && entry.returnArray)
+      .filter(Boolean);
+    if (!entries.length) {
+      return null;
+    }
+    const prepared = receiptSettings(settings, await loadBranch(db, scope));
+    let last = null;
+    for (const entry of entries) {
+      const row = await journal.queueReturn(db, scope, sale, entry, prepared);
+      if (row) {
+        last = row;
+      }
+    }
+    const touched = await drainScope(db, scope, settings);
+    if (!last) {
+      return null;
+    }
+    return snapshotOf(last, touched).snapshot;
+  });
+}
+
+const EVENT_KINDS = ['opening', 'cash_in', 'cash_out', 'z', 'x', 'login', 'logout', 'null'];
+
+/**
+ * A fiscal event without a sale.
+ *
+ * @param {object} event { type: opening|cash_in|cash_out|z|x|login|logout|null,
+ *                         amount, description, reason, actor: { id, name } }
+ * @returns the journal outcome { status, fn, message ... } or null when off
+ */
+async function recordEvent(context, event = {}, { db: givenDb } = {}) {
+  if (!EVENT_KINDS.includes(event.type)) {
+    throw Object.assign(new Error('Unknown EFR event'), { status: 400 });
+  }
+  return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
+    const prepared = receiptSettings(settings, await loadBranch(db, scope));
+    const actor = event.actor || {};
+    if (event.type !== 'login' && event.type !== 'logout') {
+      await ensureLoggedIn(db, scope, prepared, actor);
+    }
+    let body;
+    let kind = 'event';
+    if (event.type === 'opening' || event.type === 'cash_in' || event.type === 'cash_out') {
+      const amount = Math.abs(Number(event.amount) || 0);
+      if (!amount && event.type !== 'opening') {
+        return null;
+      }
+      body = receipt.buildCashTransaction(
+        {
+          kind: event.type === 'opening' ? 'opening' : 'pay',
+          amount: event.type === 'cash_out' ? -amount : amount,
+          description: event.description,
+          reason: event.reason || cashReason(settings.country, event.type),
+          actor,
+        },
+        prepared
+      );
+      kind = 'cash';
+    } else if (event.type === 'z' || event.type === 'x') {
+      body = receipt.buildReportTransaction(event.type.toUpperCase(), actor, prepared);
+    } else if (event.type === 'null') {
+      body = receipt.buildNullReceipt(actor, prepared);
+    } else {
+      body = receipt.buildOperatorEvent(event.type, actor, prepared);
+    }
+    const row = await journal.queueEvent(db, scope, {
+      kind,
+      label: event.type,
+      body,
+      settings: prepared,
+    });
+    const touched = await drainScope(db, scope, settings);
+    return snapshotOf(row, touched).snapshot;
+  });
+}
+
+/* HU needs a coded reason on every pay-in/out; elsewhere it is optional. */
+function cashReason(country, type) {
+  if (String(country).toUpperCase() !== 'HU') {
+    return '';
+  }
+  if (type === 'cash_in') {
+    return '08';
+  }
+  if (type === 'cash_out') {
+    return '41';
+  }
+  return '';
+}
+
+/**
+ * A receipt is printed again. Registered as a duplicate where the law asks
+ * for it (FR, SE); elsewhere nothing to do.
+ */
+async function reprint(saleId, context = {}, actor = null, { db: givenDb, reason } = {}) {
+  return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
+    if (!countryProfile(settings.country).reprint) {
+      return null;
+    }
+    const row = await journal.queueReprint(db, scope, saleId, { actor, reason });
+    if (!row) {
+      return null;
+    }
+    const touched = await drainScope(db, scope, settings);
+    return snapshotOf(row, touched).snapshot;
   });
 }
 
@@ -426,8 +653,29 @@ function withFiscalization(processSale) {
   };
 }
 
+/**
+ * Run an EFR hook after something else already succeeded. A failing EFR is
+ * logged, never thrown: the cash register keeps working.
+ */
+async function quietly(label, task) {
+  try {
+    return await task();
+  } catch (error) {
+    console.error(`[efr] ${label} failed:`, error.message);
+    return null;
+  }
+}
+
+function countryList() {
+  return Object.entries(COUNTRIES).map(([code, profile]) => ({
+    code,
+    name: profile.name,
+  }));
+}
+
 async function status(db, scope) {
   const settings = await readSettings(db, scope);
+  const profile = countryProfile(settings.country);
   const client = createEfrClient({
     url: settings.url,
     timeoutMs: Math.min(settings.timeout_ms, 5000),
@@ -440,11 +688,23 @@ async function status(db, scope) {
   return {
     enabled: settings.enabled,
     url: settings.url,
+    country: settings.country,
+    profile: {
+      name: profile.name,
+      fiscal_printer: profile.fiscalPrinter,
+      operator_login: profile.operatorLogin,
+      opening_balance: profile.openingBalance,
+      reprint: profile.reprint,
+      start_transaction: profile.startTransaction,
+      operator_tin: profile.operatorTin,
+      operator_ssn: profile.operatorSsn,
+    },
+    countries: countryList(),
     efr,
     pending,
     recent: recent.map((row) => ({
       id: row._id,
-      kind: row.kind,
+      kind: row.kind === 'event' || row.kind === 'cash' ? row.label || row.kind : row.kind,
       sale_id: row.sale_id,
       sale_number: row.sale_number,
       state: row.state,
@@ -485,12 +745,17 @@ module.exports = {
   decorateForPrint,
   DEFAULTS,
   SETTINGS,
+  EVENT_KINDS,
   normalizeSettings,
   readSettings,
   writeSettings,
   isCompleted,
   afterSaleSaved,
   afterSalesDeleted,
+  afterSaleReturned,
+  recordEvent,
+  reprint,
+  quietly,
   retry: retryScope,
   status,
   scopeOf,

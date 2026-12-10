@@ -17,6 +17,12 @@
     function fiscalBlock(data) {
         var efr = data && data.efr;
         if (!efr || typeof efr !== 'object') return '';
+        if (efr.status === 'registered' && efr.fiscal_printer === true) {
+            /* The fiscal receipt came out of the fiscal printer; this one is a copy. */
+            return '<section class="rd-block rd-fiscal" style="text-align:center;font-size:10px">' +
+                esc(label('Not a fiscal receipt - the fiscal receipt was printed by the fiscal printer')) +
+                (efr.fn ? '<div>' + esc(label('Fiscal no.')) + ' ' + esc(efr.fn) + '</div>' : '') + '</section>';
+        }
         if (efr.status !== 'registered') {
             var notice = efr.status === 'pending'
                 ? label('Fiscal registration pending')
