@@ -1363,10 +1363,29 @@ class SalesController extends BaseController {
       const deletedSales = await Promise.all(
         validIds.map((id) => salesService.getSaleById(id, { SaleModel }))
       );
-      const result = await salesService.deleteSales(validIds, {
-        SaleModel,
-        requireRecycleBackup: true,
-      });
+      // The fiscal void is written before the sale goes, so a stop in between cannot lose it.
+      const efrFiscal = require('../services/efr-fiscalization');
+      const efrContext = { licenseId: BaseModel.license, branchId: BaseModel.currentBranch };
+      const efrHeld = await efrFiscal.quietly('void before sale delete', () =>
+        efrFiscal.beforeSalesDeleted(deletedSales.filter(Boolean), efrContext)
+      );
+      let result;
+      try {
+        result = await salesService.deleteSales(validIds, {
+          SaleModel,
+          requireRecycleBackup: true,
+        });
+      } catch (deleteError) {
+        await efrFiscal.quietly('void after failed delete', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
+        throw deleteError;
+      }
+      if (!result || result.status !== true) {
+        await efrFiscal.quietly('void after refused delete', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
+      }
 
       // Mirror PHP sales.php::delete behaviour, which calls
       // SalesModel::deleteSaleCollectionData and forwards its
@@ -1378,14 +1397,9 @@ class SalesController extends BaseController {
 
       if (result.status === true) {
         // A deleted sale that reached the fiscal register is voided there.
-        try {
-          await require('../services/efr-fiscalization').afterSalesDeleted(
-            deletedSales.filter(Boolean),
-            { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
-          );
-        } catch (efrError) {
-          console.error('[efr] void after sale delete failed:', efrError.message);
-        }
+        await efrFiscal.quietly('void after sale delete', () =>
+          efrFiscal.afterSalesDeleted(deletedSales.filter(Boolean), efrContext)
+        );
         await Promise.all(
           validIds.map((id, index) =>
             writeSaleAudit(req, 'delete', deletedSales[index]?.sales_id || id, 'Sale deleted', {
@@ -8680,10 +8694,28 @@ class SalesController extends BaseController {
         return this.error(res, 'Sale is already cancelled', 400);
       }
 
+      // The fiscal void is written before the sale goes, as in delete().
+      const efrFiscal = require('../services/efr-fiscalization');
+      const efrContext = { licenseId: BaseModel.license, branchId: BaseModel.currentBranch };
+      const efrHeld = await efrFiscal.quietly('void before sale cancel', () =>
+        efrFiscal.beforeSalesDeleted([sale], efrContext)
+      );
+
       // Use the delete service which handles stock reversal and wallet updates
-      const result = await salesService.deleteSales([saleId], { SaleModel });
+      let result;
+      try {
+        result = await salesService.deleteSales([saleId], { SaleModel });
+      } catch (deleteError) {
+        await efrFiscal.quietly('void after failed cancel', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
+        throw deleteError;
+      }
 
       if (result && result.status === true) {
+        await efrFiscal.quietly('void after sale cancel', () =>
+          efrFiscal.afterSalesDeleted([sale], efrContext)
+        );
         await writeSaleAudit(req, 'cancel', sale.sales_id || saleId, 'Sale cancelled', {
           sales_id: sale.sales_id || '',
           total: sale.sales_total || sale.total || 0,
@@ -8708,6 +8740,9 @@ class SalesController extends BaseController {
         }
         return this.success(res, result.data, 'Sale cancelled');
       } else {
+        await efrFiscal.quietly('void after failed cancel', () =>
+          efrFiscal.cancelSalesDeletion(efrHeld, efrContext)
+        );
         return this.error(res, result?.message || 'Failed to cancel sale', 500);
       }
     } catch (error) {

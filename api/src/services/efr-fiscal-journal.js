@@ -42,6 +42,15 @@
  * opened. The TID is stored on the row before the Tra is sent, so a resend
  * repeats the very same transaction.
  *
+ * HELD VOIDS. A void is written BEFORE the thing it belongs to is certain: a
+ * deletion's void before the sale is removed, a correction's void before its
+ * replacement is inserted. Such a void carries `held` and is not sent. It is
+ * released once the sale is gone (deletion) or the replacement row exists
+ * (correction), and dropped if that does not happen within HOLD_MS (the
+ * deletion failed, the process died halfway) - the old registration then
+ * stands again. A crash therefore never loses a void and never sends one whose
+ * other half is missing.
+ *
  * Local-only data (api/src/sync/collections.json): the journal belongs to the
  * installation that talks to this EFR. The outcome is copied onto the sale as
  * `efr`, and that travels with normal sales sync.
@@ -53,6 +62,7 @@ const { RC } = require('./efr-client');
 const { countryProfile } = require('./efr-countries');
 
 const COLLECTION = 'efr_journal';
+const HOLD_MS = 2 * 60 * 1000;
 
 const STATE = Object.freeze({
   PENDING: 'pending',
@@ -123,7 +133,7 @@ function needsStart(settings, kind) {
   return countryProfile(settings.country).startTransaction && STARTED_KINDS.includes(kind);
 }
 
-async function queueVoidOf(db, scope, registration, reason, settings) {
+async function queueVoidOf(db, scope, registration, reason, settings, held = null) {
   const row = await insertRow(db, scope, {
     kind: 'void',
     sale_id: registration.sale_id,
@@ -132,6 +142,7 @@ async function queueVoidOf(db, scope, registration, reason, settings) {
     reason: reason || '',
     country: settings.country || '',
     needs_start: needsStart(settings, 'void'),
+    ...(held ? { held, held_at: new Date() } : {}),
   });
   await collection(db).updateOne({ _id: registration._id }, { $set: { voided_by: row._id } });
   return row;
@@ -157,6 +168,19 @@ async function queueStart(db, scope, sale, settings) {
   });
 }
 
+/* Same articles and totals; only the open balance of the registered receipt got paid. */
+function isSettlement(registered, next) {
+  const before = registered?.Tra?.ESR;
+  const after = next?.Tra?.ESR;
+  if (!before || !after || !(before.PayA || []).some((row) => row.PayG === 'open')) {
+    return false;
+  }
+  return (
+    receipt.contentDigest(before, { withPayments: false }) ===
+    receipt.contentDigest(after, { withPayments: false })
+  );
+}
+
 /**
  * Queue a completed sale. Idempotent: the same content is queued once; changed
  * content voids the earlier registration and queues the new one.
@@ -165,13 +189,22 @@ async function queueStart(db, scope, sale, settings) {
  */
 async function queueSale(db, scope, sale, settings, { now = new Date() } = {}) {
   const saleId = String(sale._id);
-  const { body, digest } = receipt.buildSaleTransaction(sale, settings, { now });
+  let built;
+  try {
+    built = receipt.buildSaleTransaction(sale, settings, { now });
+  } catch (error) {
+    // Permanent: this sale cannot be turned into a receipt. Database errors below are not.
+    error.efrConversion = true;
+    throw error;
+  }
+  const { body, digest } = built;
   const current = await activeRegistration(db, scope, saleId);
   if (current && current.digest === digest) {
     return current;
   }
-  if (current) {
-    await queueVoidOf(db, scope, current, 'Sale corrected', settings);
+  if (current && isSettlement(current.body, body)) {
+    // An open balance paid later is not a corrected receipt: registered as it was.
+    return current;
   }
   const row = {
     kind: 'sale',
@@ -181,8 +214,31 @@ async function queueSale(db, scope, sale, settings, { now = new Date() } = {}) {
     body,
     needs_start: needsStart(settings, 'sale'),
   };
+  if (!current) {
+    return insertSaleRow(db, scope, row);
+  }
+  // A correction: the void is held until the replacement exists, and the
+  // replacement waits for the void (and is refused if the void is refused).
+  row._id = new ObjectId().toHexString();
+  const voided = await queueVoidOf(db, scope, current, 'Sale corrected', settings, {
+    reason: 'correction',
+    replacement_id: row._id,
+  });
+  row.depends_on = voided._id;
+  let inserted;
+  try {
+    inserted = await insertSaleRow(db, scope, row);
+  } catch (error) {
+    await dropVoid(db, voided);
+    throw error;
+  }
+  await collection(db).updateOne({ _id: voided._id }, { $unset: { held: '', held_at: '' } });
+  return inserted;
+}
+
+async function insertSaleRow(db, scope, row) {
   if (row.needs_start) {
-    const start = await openStart(db, scope, saleId);
+    const start = await openStart(db, scope, row.sale_id);
     if (start) {
       row.start_id = start._id;
       await collection(db).updateOne({ _id: start._id }, { $set: { used_by: 'sale' } });
@@ -191,16 +247,76 @@ async function queueSale(db, scope, sale, settings, { now = new Date() } = {}) {
   return insertRow(db, scope, row);
 }
 
+/* A void that will not be sent: the registration it was meant to cancel stands again. */
+async function dropVoid(db, row) {
+  await collection(db).updateOne(
+    { _id: row._id, state: STATE.PENDING },
+    { $set: { state: STATE.CANCELLED, updated_at: new Date() } }
+  );
+  await collection(db).updateOne(
+    { _id: row.depends_on, voided_by: row._id },
+    { $unset: { voided_by: '' } }
+  );
+}
+
+async function saleExists(db, saleId) {
+  const id = ObjectId.isValid(String(saleId)) ? new ObjectId(String(saleId)) : saleId;
+  return Boolean(await db.collection('sales').findOne({ _id: id }, { projection: { _id: 1 } }));
+}
+
+/* release: the other half exists, send it. drop: it never came. wait: not yet. */
+async function holdVerdict(db, row) {
+  if (row.held.reason === 'correction') {
+    const replacement = await collection(db).findOne({ _id: row.held.replacement_id });
+    if (replacement) {
+      return 'release';
+    }
+  } else if (!(await saleExists(db, row.sale_id))) {
+    return 'release';
+  }
+  const age = Date.now() - new Date(row.held_at || row.created_at).getTime();
+  return age > HOLD_MS ? 'drop' : 'wait';
+}
+
+/**
+ * The deletion did not happen (or only partly): drop the held voids of sales
+ * that still exist. Voids of sales that are gone are left for the drain.
+ */
+async function dropHeldVoids(db, ids) {
+  for (const id of ids || []) {
+    const row = await collection(db).findOne({ _id: id, state: STATE.PENDING });
+    if (row && row.held && (await saleExists(db, row.sale_id))) {
+      await dropVoid(db, row);
+    }
+  }
+}
+
 /**
  * Queue the void of a sale that is being deleted. Nothing to do when the sale
- * was never registered or was refused.
+ * was never registered or was refused. With `hold` the void is written before
+ * the deletion and only sent once the sale is gone.
  */
-async function queueVoid(db, scope, saleId, { reason = 'Sale deleted', settings = {} } = {}) {
+async function queueVoid(
+  db,
+  scope,
+  saleId,
+  { reason = 'Sale deleted', settings = {}, hold = false } = {}
+) {
+  const waiting = await collection(db).findOne({
+    ...scopeFilter(scope),
+    sale_id: String(saleId),
+    kind: 'void',
+    state: STATE.PENDING,
+    'held.reason': 'deletion',
+  });
+  if (waiting) {
+    return waiting;
+  }
   const current = await activeRegistration(db, scope, saleId);
   if (!current) {
     return null;
   }
-  return queueVoidOf(db, scope, current, reason, settings);
+  return queueVoidOf(db, scope, current, reason, settings, hold ? { reason: 'deletion' } : null);
 }
 
 /**
@@ -306,6 +422,8 @@ function saleSnapshot(row) {
       code: result.fis?.code || '',
       tags: result.fis?.tags || [],
       duplicate: result.errorCode === '#DUPLICATE',
+      // An OK can still carry a message the operator has to see.
+      message: result.userMessage || '',
     });
     if (row.tid) {
       snapshot.tid = row.tid;
@@ -345,6 +463,24 @@ function referenceOf(original) {
  * { cancel: true } (nothing to reference).
  */
 async function resolveBody(db, row, now) {
+  if (row.kind === 'sale' && row.depends_on) {
+    // The replacement of a correction goes out only after its void.
+    const voided = await collection(db).findOne({ _id: row.depends_on });
+    if (voided && voided.state === STATE.PENDING) {
+      return { stop: true };
+    }
+    if (voided && voided.state === STATE.REJECTED) {
+      const why = voided.result?.userMessage || 'refused by the EFR';
+      return {
+        reject: {
+          rc: RC.BAD,
+          errorCode: '#VOID_REJECTED',
+          userMessage: `The earlier receipt could not be cancelled: ${why}`,
+        },
+      };
+    }
+    return { body: row.body };
+  }
   if (!['void', 'return', 'reprint'].includes(row.kind)) {
     return { body: row.body };
   }
@@ -440,7 +576,22 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
     .toArray();
   const touched = [];
   for (const row of pending) {
+    if (row.held) {
+      const verdict = await holdVerdict(db, row);
+      if (verdict === 'wait') {
+        continue;
+      }
+      if (verdict === 'drop') {
+        await dropVoid(db, row);
+        continue;
+      }
+      await collection(db).updateOne({ _id: row._id }, { $unset: { held: '', held_at: '' } });
+    }
     const resolved = await resolveBody(db, row, now);
+    if (resolved.reject) {
+      touched.push(await settle(db, row, { state: STATE.REJECTED, result: resolved.reject }));
+      continue;
+    }
     if (resolved.cancel) {
       touched.push(await settle(db, row, { state: STATE.CANCELLED }));
       continue;
@@ -480,6 +631,13 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
     }
     if (result.rc === RC.BAD) {
       touched.push(await settle(db, sent, { state: STATE.REJECTED, result, attempts }));
+      if (row.kind === 'void') {
+        // The registration was not cancelled: it stands, and can be voided again.
+        await collection(db).updateOne(
+          { _id: row.depends_on, voided_by: row._id },
+          { $unset: { voided_by: '' } }
+        );
+      }
       continue;
     }
     // NO or no answer: keep it, and keep everything after it waiting too.
@@ -487,6 +645,39 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
     break;
   }
   return touched;
+}
+
+/* Final sale/return outcomes whose snapshot never reached the sale document. */
+async function unpublished(db, scope, { limit = 200 } = {}) {
+  return collection(db)
+    .find({
+      ...scopeFilter(scope),
+      kind: { $in: ['sale', 'return'] },
+      state: { $in: [STATE.REGISTERED, STATE.REJECTED] },
+      published_at: { $exists: false },
+    })
+    .sort({ order: 1 })
+    .limit(limit)
+    .toArray();
+}
+
+async function markPublished(db, row) {
+  await collection(db).updateOne({ _id: row._id }, { $set: { published_at: new Date() } });
+}
+
+/* Only the newest sale row of a sale may write its `efr`; an older one is history. */
+async function isCurrentSaleRow(db, scope, row) {
+  const newer = await collection(db).findOne(
+    {
+      ...scopeFilter(scope),
+      kind: 'sale',
+      sale_id: row.sale_id,
+      order: { $gt: row.order },
+      state: { $ne: STATE.CANCELLED },
+    },
+    { projection: { _id: 1 } }
+  );
+  return !newer;
 }
 
 async function pendingCount(db, scope) {
@@ -508,6 +699,10 @@ module.exports = {
   queueSale,
   queueStart,
   queueVoid,
+  dropHeldVoids,
+  unpublished,
+  markPublished,
+  isCurrentSaleRow,
   queueReturn,
   queueReprint,
   queueEvent,

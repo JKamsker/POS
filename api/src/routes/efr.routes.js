@@ -123,7 +123,15 @@ router.post('/retry', async (req, res) => {
     const db = await dbOf();
     const touched = await efr.retry(db, scope);
     const status = await efr.status(db, scope);
-    return ok(res, { sent: touched.length, pending: status.pending });
+    const registered = touched.filter((row) => row.state === 'registered').length;
+    const rejected = touched.filter((row) => row.state === 'rejected').length;
+    return ok(res, {
+      // sent = receipts the EFR accepted; attempted also counts refused and still waiting ones.
+      sent: registered,
+      rejected,
+      attempted: touched.filter((row) => row.state !== 'cancelled').length,
+      pending: status.pending,
+    });
   } catch (error) {
     console.error('[efr] retry failed:', error);
     return fail(res, 'Could not resend to the EFR', 500);

@@ -122,6 +122,57 @@ test('only plain http(s) URLs without credentials are accepted', () => {
   );
 });
 
+test('Fis.FN is kept as deviceFn next to ESR.FN', () => {
+  const both = parseTraC({ Result: { RC: 'OK' }, ESR: { FN: 'E1' }, Fis: { FN: 'D1' } });
+  assert.equal(both.fn, 'E1');
+  assert.equal(both.deviceFn, 'D1');
+  const only = parseTraC({ Result: { RC: 'OK' }, Fis: { FN: 'D2' } });
+  assert.equal(only.fn, 'D2');
+  assert.equal(only.deviceFn, 'D2');
+});
+
+test('a malformed Fis.Tag is an invalid answer: UNKNOWN, never a rejection', async () => {
+  for (const Tag of [[null], [1], null]) {
+    const payload = { TraC: { Result: { RC: 'OK' }, Fis: { Tag } } };
+    const client = createEfrClient({}, { transport: async () => reply(200, payload) });
+    const result = await client.register({});
+    if (Tag === null) {
+      assert.equal(result.rc, RC.OK);
+    } else {
+      assert.equal(result.rc, RC.UNKNOWN);
+    }
+  }
+  assert.equal(parseTraC({ Result: { RC: 'OK' }, Fis: { Tag: { Name: 'a' } } }).fis.tags.length, 1);
+  assert.equal(
+    parseTraC({
+      Result: {
+        get RC() {
+          throw new Error('boom');
+        },
+      },
+    }),
+    null
+  );
+});
+
+test('a stalled body is a timeout, not an answer', async () => {
+  const stalled = {
+    status: 200,
+    json: () => Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+  };
+  const client = createEfrClient({}, { transport: async () => stalled });
+  const result = await client.register({});
+  assert.equal(result.rc, RC.UNKNOWN);
+  assert.deepEqual(result.warnings, ['timeout']);
+  const state = await client.state();
+  assert.equal(state.reachable, false);
+  assert.equal(state.error, 'timeout');
+  // a non-JSON body is still just an unusable answer
+  const html = { status: 200, json: () => Promise.reject(new SyntaxError('x')) };
+  const plain = createEfrClient({}, { transport: async () => html });
+  assert.equal((await plain.state()).reachable, true);
+});
+
 test('parseTraC accepts the unwrapped form and rejects garbage', () => {
   assert.equal(parseTraC({ Result: { RC: 'OK' } }).rc, RC.OK);
   assert.equal(parseTraC({ hello: 1 }), null);

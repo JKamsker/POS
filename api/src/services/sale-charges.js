@@ -25,6 +25,7 @@ async function normalizeSaleCharges(input, existing, context) {
     const taxed = charge.taxed === true || charge.taxed === 'true';
     let taxAmount = 0;
     let taxName = '';
+    let taxRate = null;
     if (taxed) {
       const previous = (existing || []).find(
         (c) =>
@@ -36,6 +37,7 @@ async function normalizeSaleCharges(input, existing, context) {
       if (previous) {
         taxAmount = previous.tax_amount;
         taxName = previous.tax_name;
+        taxRate = Number.isFinite(Number(previous.tax_rate)) ? Number(previous.tax_rate) : null;
       } else {
         if (defaultTax === undefined) {
           const taxId = context.branchSettings?.default_tax;
@@ -52,6 +54,7 @@ async function normalizeSaleCharges(input, existing, context) {
           throw new BadRequestError('The default charge tax is unavailable. Refresh settings.');
         taxAmount = Math.round(amount * Number(defaultTax.rate)) / 100;
         taxName = String(defaultTax.name || '').slice(0, 40);
+        taxRate = Number(defaultTax.rate);
       }
       if (
         !Number.isFinite(Number(charge.tax_amount)) ||
@@ -67,6 +70,8 @@ async function normalizeSaleCharges(input, existing, context) {
       taxed,
       tax_name: taxName,
       tax_amount: taxAmount,
+      // The rate itself, so a fiscal register can be told which tax group applies.
+      ...(taxRate === null ? {} : { tax_rate: taxRate }),
       source: charge.source === 'quote' ? 'quote' : 'manual',
     });
   }

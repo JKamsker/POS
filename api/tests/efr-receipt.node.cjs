@@ -123,14 +123,43 @@ test('a sale maps to positions, discounts, payments and taxes that all add up to
   assert.match(digest, /^[a-f0-9]{64}$/);
 });
 
-test('the digest ignores the time and the payment, not the content', () => {
+test('the digest ignores the time, not the content or the tender', () => {
   const a = buildSaleTransaction(sale(), settings, { now: new Date(2026, 0, 1) }).digest;
   const b = buildSaleTransaction(sale({ multi_payment: { Card: 34.85 } }), settings, {
     now: new Date(2026, 5, 1),
   }).digest;
   const c = buildSaleTransaction(sale({ sales_total: 33.85 }), settings).digest;
-  assert.equal(a, b);
+  const sameTender = buildSaleTransaction(sale(), settings, { now: new Date(2026, 5, 1) }).digest;
+  assert.equal(a, sameTender);
+  assert.notEqual(a, b); // Cash -> Card at the same total is a payment correction
   assert.notEqual(a, c);
+});
+
+test('an additional charge uses the recorded or configured rate, not tax/net', () => {
+  const rate10 = { ...settings, taxGroups: { 10: 'A' } };
+  const viaConfig = buildSaleTransaction(
+    sale({
+      items: [],
+      charges: [{ name: 'Pack', amount: 0.05, tax_amount: 0.01 }],
+      sales_total: 0.06,
+      sales_round_off: 0,
+      multi_payment: { Cash: 0.06 },
+    }),
+    rate10
+  ).body.Tra.ESR;
+  assert.equal(viaConfig.PosA[0].TaxG, 'A');
+  const recorded = buildSaleTransaction(
+    sale({
+      items: [],
+      charges: [{ name: 'Pack', amount: 0.05, tax_amount: 0.01, tax_rate: 10 }],
+      sales_total: 0.06,
+      sales_round_off: 0,
+      multi_payment: { Cash: 0.06 },
+    }),
+    { ...settings, taxGroups: {} }
+  ).body.Tra.ESR;
+  assert.equal(recorded.PosA[0].TaxG, '10');
+  assert.equal(recorded.TaxA[0].Prc, '10');
 });
 
 test('single payment, partial payment and unpaid sales', () => {

@@ -19,6 +19,16 @@ PosnicPro.efrSettings = {
     _mapText: function (map) {
         return Object.keys(map || {}).map(function (key) { return key + '=' + map[key]; }).join(', ');
     },
+    /* The text shown for a map is lossy for names containing , ; = - so a field the
+       person did not touch is sent back as the object the server gave us. */
+    _mapValue: function (field) {
+        var raw = $('#efr_' + field).val();
+        var saved = PosnicPro.efrSettings._saved && PosnicPro.efrSettings._saved[field];
+        if (saved && typeof saved === 'object' && raw === PosnicPro.efrSettings._mapText(saved)) {
+            return saved;
+        }
+        return raw;
+    },
     _countries: function (list, selected) {
         var esc = PosnicPro.efrSettings._esc;
         var html = '<option value="">' + esc(PosnicPro.efrSettings._t('lang_efr_generic', 'Generic')) + '</option>';
@@ -57,13 +67,13 @@ PosnicPro.efrSettings = {
             tl: $('#efr_tl').val(),
             tt: $('#efr_tt').val(),
             timeout_ms: Number($('#efr_timeout_ms').val()) || 10000,
-            tax_groups: $('#efr_tax_groups').val(),
-            payment_groups: $('#efr_payment_groups').val(),
+            tax_groups: PosnicPro.efrSettings._mapValue('tax_groups'),
+            payment_groups: PosnicPro.efrSettings._mapValue('payment_groups'),
             default_payment_group: $('#efr_default_payment_group').val(),
             tax_id: $('#efr_tax_id').val(),
             test: $('#efr_test').is(':checked'),
-            operator_tins: $('#efr_operator_tins').val(),
-            operator_ssns: $('#efr_operator_ssns').val(),
+            operator_tins: PosnicPro.efrSettings._mapValue('operator_tins'),
+            operator_ssns: PosnicPro.efrSettings._mapValue('operator_ssns'),
             non_taxable_group: $('#efr_non_taxable_group').val() || 'E'
         };
         PosnicPro.put({ url: 'efr/settings', data: JSON.stringify(body) }, function (response) {
@@ -141,6 +151,12 @@ PosnicPro.efrSettings = {
         }).then(function (yes) { if (yes) send(); });
     }
 };
+
+/* A branch switch must not leave the previous branch's values in the form, or a
+   later save would write them to the new branch: reload for the new branch. */
+$(document).on('posnic:branch-changed', function () {
+    if ($('#efr_settings_form').length) { PosnicPro.efrSettings.load(); }
+});
 
 /*
  * A receipt printed again after the sale: registered as a duplicate where

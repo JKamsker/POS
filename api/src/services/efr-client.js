@@ -83,6 +83,15 @@ function text(value) {
  * Label and Value). Anything else in Fis is kept as-is for later use.
  */
 function parseTraC(payload) {
+  try {
+    return readTraC(payload);
+  } catch {
+    // Never throw on a malformed answer: the caller treats null as UNKNOWN.
+    return null;
+  }
+}
+
+function readTraC(payload) {
   // TraC answers a Tra; TraSC answers the German start of a transaction (TraS).
   const trac =
     payload && typeof payload === 'object' ? payload.TraC || payload.TraSC || payload : null;
@@ -92,6 +101,10 @@ function parseTraC(payload) {
   }
   const esr = trac.ESR && typeof trac.ESR === 'object' ? trac.ESR : {};
   const fis = trac.Fis && typeof trac.Fis === 'object' ? trac.Fis : null;
+  const rawTags = asArray(fis?.Tag);
+  if (rawTags.some((tag) => !tag || typeof tag !== 'object')) {
+    return null;
+  }
   const warnings = asArray(result.Warning).map(text);
   if (typeof result.Warning === 'string') {
     warnings.splice(0, warnings.length, result.Warning);
@@ -104,6 +117,8 @@ function parseTraC(payload) {
     sq: text(trac.SQ),
     // Fiscal-printer countries (IT) return the fiscal number in Fis.FN.
     fn: text(esr.FN || fis?.FN),
+    // The number the fiscal device assigned, kept apart from ESR.FN.
+    deviceFn: text(fis?.FN),
     tn: text(esr.TN),
     date: text(esr.D),
     fis: fis
@@ -111,7 +126,7 @@ function parseTraC(payload) {
           tid: text(fis.TID),
           startDate: text(fis.StartD),
           code: text(fis.Code),
-          tags: asArray(fis.Tag).map((tag) => ({
+          tags: rawTags.map((tag) => ({
             name: text(tag.Name),
             label: text(tag.Label),
             value: text(tag.Value),
@@ -130,6 +145,7 @@ function unknown(reason) {
     warnings: [reason],
     sq: '',
     fn: '',
+    deviceFn: '',
     tn: '',
     date: '',
     fis: null,
@@ -163,7 +179,10 @@ function createEfrClient(config = {}, { transport = globalThis.fetch } = {}) {
       let payload = null;
       try {
         payload = await response.json();
-      } catch {
+      } catch (error) {
+        if (controller.signal.aborted || error?.name === 'AbortError') {
+          throw error;
+        }
         payload = null;
       }
       return { status: response.status, payload };

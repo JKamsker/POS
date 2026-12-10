@@ -76,9 +76,18 @@ The EFR rule is that a transaction is "in both systems, or none". The sale is co
 
 Each journal row is written before its request and counts its attempt before sending, so a crash can only lead to a `/restart`. Rows leave in the order they were written, and draining stops at the first one the EFR cannot take now. A void waits for its registration and is dropped if that registration was rejected. A sale never fails because of the EFR.
 
+Further guarantees:
+
+- **Deletes and cancellations.** The void is written (held) before the sale is removed and released once it is gone, so a crash between the two still voids it. A failed delete drops the hold; a stale hold of a sale that still exists is dropped after two minutes.
+- **Corrections.** The void and its replacement are written together; the replacement waits for the void and is rejected (`#VOID_REJECTED`) if the EFR refuses the void, so the old registration stands.
+- **Open balances.** A sale on account that is paid later keeps its registration; only a changed tender on a paid receipt is a correction.
+- **Publishing.** A settled row is copied to its sale until that succeeded (`published_at`), and an older registration never overwrites a newer pending correction.
+- **Checkout time.** The till waits at most 20 s (`EFR_CHECKOUT_BUDGET_MS`), in fiscal-printer countries as long as the printer may take; past that it gets `pending` while the same ordered drain continues.
+- **Restarts.** On server start every branch with the EFR switched on gets the one-minute retry timer again.
+
 ## Settings and sync
 
-- `GET/PUT /api/efr/settings` (writing needs an owner-class account), `GET /api/efr/status`, `POST /api/efr/retry`, `POST /api/efr/event`, `POST /api/efr/reprint/:saleId`.
+- `GET/PUT /api/efr/settings` (writing needs an owner-class account), `GET /api/efr/status`, `POST /api/efr/retry` (answers `sent`, `rejected`, `attempted`, `pending`), `POST /api/efr/event`, `POST /api/efr/reprint/:saleId`.
 - `efr_settings` and `efr_journal` are **local-only** (`api/src/sync/collections.json`). The EFR address and terminal number belong to the till next to that EFR, like a printer, and replaying the journal on another installation would register receipts on a second fiscal terminal.
 - The outcome is stored on the sale as `efr`, which travels with normal sales sync. Other tills and the cloud therefore see the fiscal number read-only.
 - The settings page is under Manage › Fiscalization (EFR) and registered in universal search (aliases EFR, efsta, TSE, fiscal register ...).
@@ -89,7 +98,7 @@ Each journal row is written before its request and counts its attempt before sen
 node --test api/tests/efr-client.node.cjs api/tests/efr-receipt.node.cjs api/tests/efr-fiscalization.integration.cjs
 ```
 
-These 37 tests use a real temporary MongoDB and a mock EFR on a local port (including `TraS`/`TraSC`). They cover registering, offline with `/restart`, ordering, `BAD`, correction (void plus new registration), delete (void), a void waiting on or dropped with its registration, the sweep, settings validation, that nothing happens while the feature is off, and per country: the German TSE start for table orders and voids, returns (HU), opening balance, pay-in/out and Z report (HU), automatic login and logout (BE), reprints (FR, and none in AT), the fiscal-printer flag (IT), and that every country's sale still adds up. The sale service and register/sales controller unit suites (447 tests) still pass.
+These 54 tests use a real temporary MongoDB and a mock EFR on a local port (including `TraS`/`TraSC`). They cover registering, offline with `/restart`, ordering, `BAD`, correction (void plus new registration), delete (void), a void waiting on or dropped with its registration, the sweep, settings validation, that nothing happens while the feature is off, and per country: the German TSE start for table orders and voids, returns (HU), opening balance, pay-in/out and Z report (HU), automatic login and logout (BE), reprints (FR, and none in AT), the fiscal-printer flag (IT), and that every country's sale still adds up. The sale service and register/sales controller unit suites (447 tests) still pass.
 
 ## Not done yet
 

@@ -47,6 +47,9 @@ const { PAYMENT_GROUPS, DEFAULT_PAYMENT_GROUP, DEFAULT_NON_TAXABLE_GROUP } = rec
 
 const SETTINGS = 'efr_settings';
 const RETRY_INTERVAL_MS = 60 * 1000;
+/* How long a checkout waits for the EFR before the till gets "pending" and the
+   drain carries on in the background. */
+const CHECKOUT_BUDGET_MS = Number(process.env.EFR_CHECKOUT_BUDGET_MS) || 20 * 1000;
 
 const DEFAULTS = Object.freeze({
   enabled: false,
@@ -208,6 +211,11 @@ async function writeSettings(db, scope, input, { userId = '' } = {}) {
     },
     { upsert: true }
   );
+  if (settings.enabled) {
+    remember(db, scope);
+  } else {
+    forget(scope);
+  }
   return settings;
 }
 
@@ -270,8 +278,39 @@ function serialized(scope, task) {
 const known = new Map();
 let timer = null;
 
-function remember(db, scope, settings) {
-  known.set(`${scope.license}:${scope.branchId}`, { db, scope, settings });
+function scopeKey(scope) {
+  return `${scope.license}:${scope.branchId}`;
+}
+
+function forget(scope) {
+  known.delete(scopeKey(scope));
+}
+
+/*
+ * Background recovery must not depend on a sale being saved first: after an API
+ * restart, waiting rows would otherwise sit until the next hooked sale. Every
+ * entry point calls this; the first call loads all enabled branches.
+ */
+let recovered = false;
+async function startBackgroundRecovery(givenDb) {
+  if (recovered) {
+    return;
+  }
+  recovered = true;
+  try {
+    const db = givenDb || (await require('../models/base.model').getDb());
+    const rows = await db.collection(SETTINGS).find({ enabled: true }).toArray();
+    for (const row of rows) {
+      remember(db, { license: String(row.license), branchId: String(row.branch_id) });
+    }
+  } catch (error) {
+    recovered = false;
+    console.warn('[efr] could not load branches for background retry:', error.message);
+  }
+}
+
+function remember(db, scope) {
+  known.set(scopeKey(scope), { db, scope });
   if (!timer) {
     timer = setInterval(() => {
       for (const { db: knownDb, scope: knownScope } of known.values()) {
@@ -294,7 +333,7 @@ function saleFilter(saleId) {
   return { _id: saleId };
 }
 
-async function writeSnapshots(db, rows, settings) {
+async function writeSnapshots(db, scope, rows, settings) {
   const fiscalPrinter = countryProfile(settings.country).fiscalPrinter;
   for (const row of rows) {
     if (!row.sale_id) {
@@ -302,14 +341,22 @@ async function writeSnapshots(db, rows, settings) {
     }
     const snapshot = journal.saleSnapshot(row);
     if (row.kind === 'sale') {
-      if (fiscalPrinter) {
-        snapshot.fiscal_printer = true;
+      // An older registration must not replace the snapshot of a newer (pending) correction.
+      if (await journal.isCurrentSaleRow(db, scope, row)) {
+        if (fiscalPrinter) {
+          snapshot.fiscal_printer = true;
+        }
+        await db
+          .collection('sales')
+          .updateOne(saleFilter(row.sale_id), { $set: { efr: snapshot } });
       }
-      await db.collection('sales').updateOne(saleFilter(row.sale_id), { $set: { efr: snapshot } });
     } else if (row.kind === 'return' && row.return_id) {
       await db.collection('sales').updateOne(saleFilter(row.sale_id), {
         $set: { [`efr_returns.${row.return_id}`]: snapshot },
       });
+    }
+    if (row.state === journal.STATE.REGISTERED || row.state === journal.STATE.REJECTED) {
+      await journal.markPublished(db, row);
     }
   }
 }
@@ -338,17 +385,27 @@ async function sweep(db, scope, settings, branch) {
     .find({
       branch_id: { $in: branchIds },
       efr: { $exists: false },
+      // The completion filter belongs in the query: unfinished sales must not fill the limit.
+      sale_process: { $ne: 'Hold' },
+      $nor: [{ sale_process: 'KOT', payment_status: { $ne: 'Paid' } }],
       $or: [{ updated_date: { $gte: since } }, { created_date: { $gte: since } }],
     })
     .sort({ updated_date: 1, _id: 1 })
     .limit(100)
     .toArray();
+  const prepared = receiptSettings(settings, branch);
   let queued = 0;
   for (const sale of missing.filter(isCompleted)) {
     try {
-      await journal.queueSale(db, scope, sale, receiptSettings(settings, branch));
+      await ensureLoggedIn(db, scope, prepared, saleActor(sale));
+      await journal.queueSale(db, scope, sale, prepared);
       queued += 1;
     } catch (error) {
+      if (!error.efrConversion) {
+        // A database hiccup: leave the sale without `efr` so the next sweep tries again.
+        console.warn('[efr] sweep stopped:', error.message);
+        break;
+      }
       await markUnconvertible(db, sale, error);
     }
   }
@@ -369,16 +426,26 @@ async function markUnconvertible(db, sale, error) {
 async function drainScope(db, scope, settings) {
   const client = createEfrClient({ url: settings.url, timeoutMs: effectiveTimeout(settings) });
   const touched = await journal.drain(db, scope, client);
-  await writeSnapshots(db, touched, settings);
+  // Results that were settled but never reached their sale (a stop in between) go first.
+  const seen = new Set(touched.map((row) => row._id));
+  const stale = (await journal.unpublished(db, scope)).filter((row) => !seen.has(row._id));
+  await writeSnapshots(db, scope, [...stale, ...touched], settings);
   return touched;
 }
 
 async function retryScope(db, scope) {
-  const settings = await readSettings(db, scope);
-  if (!settings.enabled) {
+  const first = await readSettings(db, scope);
+  if (!first.enabled) {
+    forget(scope);
     return [];
   }
+  remember(db, scope);
   return serialized(scope, async () => {
+    // Switched off while this waited in the queue: start nothing new.
+    const settings = await readSettings(db, scope);
+    if (!settings.enabled) {
+      return [];
+    }
     await sweep(db, scope, settings, await loadBranch(db, scope));
     return drainScope(db, scope, settings);
   });
@@ -406,12 +473,20 @@ async function whenEnabled(context, givenDb, fallback, task) {
     return fallback;
   }
   const db = givenDb || (await require('../models/base.model').getDb());
-  const settings = await readSettings(db, scope);
-  if (!settings.enabled) {
+  const first = await readSettings(db, scope);
+  if (!first.enabled) {
     return fallback;
   }
-  remember(db, scope, settings);
-  return serialized(scope, () => task({ db, scope, settings }));
+  remember(db, scope);
+  startBackgroundRecovery(db);
+  return serialized(scope, async () => {
+    // Switched off while this waited in the queue: start nothing new.
+    const settings = await readSettings(db, scope);
+    if (!settings.enabled) {
+      return fallback;
+    }
+    return task({ db, scope, settings });
+  });
 }
 
 function snapshotOf(row, touched) {
@@ -427,10 +502,81 @@ function snapshotOf(row, touched) {
  * @returns {Promise<object|null>} the sale's `efr` snapshot, or null when
  *   fiscalization is off or the sale is not finished yet
  */
-async function afterSaleSaved(saleId, context = {}, { db: givenDb } = {}) {
+async function afterSaleSaved(
+  saleId,
+  context = {},
+  { db: givenDb, budgetMs = CHECKOUT_BUDGET_MS } = {}
+) {
   if (!saleId) {
     return null;
   }
+  const work = saveTask(saleId, context, givenDb);
+  const printer = await fiscalPrinterIn(context, givenDb);
+  /* A fiscal printer prints while the till waits; past the budget the till
+     would print its own receipt next to the fiscal one. Wait as long as the
+     EFR may take there, and say who prints in the pending answer. */
+  const outcome = await withinBudget(
+    work,
+    printer ? Math.max(budgetMs, printer + 5000) : budgetMs,
+    printer
+  );
+  if (printer && outcome && typeof outcome === 'object') {
+    outcome.fiscal_printer = true;
+  }
+  return outcome;
+}
+
+/* The EFR timeout of a fiscal-printer country, or 0 elsewhere. Never throws. */
+async function fiscalPrinterIn(context, givenDb) {
+  try {
+    const scope = scopeOf(context);
+    if (!scope) {
+      return 0;
+    }
+    const db = givenDb || (await require('../models/base.model').getDb());
+    const settings = await readSettings(db, scope);
+    if (!settings.enabled || !countryProfile(settings.country).fiscalPrinter) {
+      return 0;
+    }
+    return effectiveTimeout(settings);
+  } catch (error) {
+    return 0;
+  }
+}
+
+/*
+ * The till waits for the fiscal work only for so long. Past the budget it gets
+ * a pending snapshot at once while the same ordered drain carries on.
+ */
+function withinBudget(work, budgetMs, printer) {
+  return new Promise((resolve, reject) => {
+    let late = false;
+    const timeout = setTimeout(() => {
+      late = true;
+      resolve({
+        status: 'pending',
+        error_code: '#SLOW',
+        message: 'The fiscal register is slow; the receipt is sent in the background.',
+        ...(printer ? { fiscal_printer: true } : {}),
+      });
+    }, budgetMs);
+    work.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        if (late) {
+          console.warn('[efr] background fiscalization failed:', error.message);
+        }
+        reject(error);
+      }
+    );
+  });
+}
+
+function saveTask(saleId, context, givenDb) {
   return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
     const sale = await loadSale(db, saleId);
     if (!sale) {
@@ -445,14 +591,18 @@ async function afterSaleSaved(saleId, context = {}, { db: givenDb } = {}) {
       return null;
     }
     const prepared = receiptSettings(settings, branch);
+    // Older finished sales nobody queued (captain payments ...) go in first, so they leave first.
+    await sweep(db, scope, settings, branch);
     let row;
     try {
       await ensureLoggedIn(db, scope, prepared, saleActor(sale));
       row = await journal.queueSale(db, scope, sale, prepared);
     } catch (error) {
+      if (!error.efrConversion) {
+        throw error;
+      }
       return markUnconvertible(db, sale, error);
     }
-    await sweep(db, scope, settings, branch);
     const touched = await drainScope(db, scope, settings);
     const { snapshot, sent } = snapshotOf(row, touched);
     if (!sent) {
@@ -488,6 +638,47 @@ async function ensureLoggedIn(db, scope, prepared, actor) {
     return last;
   }
   return journal.queueEvent(db, scope, { label: 'login', body, settings: prepared });
+}
+
+/**
+ * Sales are about to be deleted: write the void of every registered one now,
+ * held until the sale is really gone, so a stop in between cannot lose it.
+ *
+ * @returns {Promise<string[]>} the held journal rows, for cancelSalesDeletion
+ */
+async function beforeSalesDeleted(sales, context = {}, { db: givenDb } = {}) {
+  if (!Array.isArray(sales) || !sales.length) {
+    return [];
+  }
+  return whenEnabled(context, givenDb, [], async ({ db, scope, settings }) => {
+    const prepared = receiptSettings(settings, await loadBranch(db, scope));
+    const held = [];
+    for (const sale of sales) {
+      if (sale && sale._id) {
+        const row = await journal.queueVoid(db, scope, String(sale._id), {
+          settings: prepared,
+          hold: true,
+        });
+        if (row) {
+          held.push(row._id);
+        }
+      }
+    }
+    return held;
+  });
+}
+
+/** The deletion failed: voids held for sales that still exist are dropped. */
+async function cancelSalesDeletion(held, context = {}, { db: givenDb } = {}) {
+  if (!Array.isArray(held) || !held.length) {
+    return;
+  }
+  const scope = scopeOf(context);
+  if (!scope) {
+    return;
+  }
+  const db = givenDb || (await require('../models/base.model').getDb());
+  await serialized(scope, () => journal.dropHeldVoids(db, held));
 }
 
 /** Sales were deleted: void every one that was registered. */
@@ -751,7 +942,10 @@ module.exports = {
   writeSettings,
   isCompleted,
   afterSaleSaved,
+  beforeSalesDeleted,
+  cancelSalesDeletion,
   afterSalesDeleted,
+  startBackgroundRecovery,
   afterSaleReturned,
   recordEvent,
   reprint,

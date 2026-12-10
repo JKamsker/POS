@@ -189,6 +189,37 @@ function taxGroupFor(rate, taxGroups) {
   return key;
 }
 
+/*
+ * The rate of an additional charge. A recorded rate wins. Without one, the
+ * rate is derived from tax and net, but a tax rounded to the minor unit gives
+ * a wrong quotient (0.05 at 10% has tax 0.01 = 20%), so a configured rate
+ * that reproduces the stored tax is preferred over the raw quotient.
+ */
+function chargeRate(charge, netMinor, taxMinor, taxGroups, digits) {
+  const recorded = charge.tax_rate;
+  if (
+    recorded !== undefined &&
+    recorded !== null &&
+    recorded !== '' &&
+    Number.isFinite(+recorded)
+  ) {
+    return num(recorded);
+  }
+  if (!taxMinor) {
+    return 0;
+  }
+  const configured = Object.keys(taxGroups && typeof taxGroups === 'object' ? taxGroups : {})
+    .map((key) => parseFloat(key))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const match = configured.find(
+    (value) => Math.round(netMinor * (value / 100) + 1e-7) === Math.abs(taxMinor)
+  );
+  if (match !== undefined) {
+    return match;
+  }
+  return Math.round((taxMinor / netMinor) * 10000) / 100;
+}
+
 function paymentGroupFor(name, paymentGroups, fallback) {
   const label = clean(name, 60);
   const map = paymentGroups && typeof paymentGroups === 'object' ? paymentGroups : {};
@@ -509,7 +540,7 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' 
     }
     const taxMinor = toMinor(charge.tax_amount, digits);
     const grossMinor = netMinor + taxMinor;
-    const rate = netMinor ? Math.round((taxMinor / netMinor) * 10000) / 100 : 0;
+    const rate = chargeRate(charge, netMinor, taxMinor, settings.taxGroups, digits);
     const group = taxGroupFor(rate, settings.taxGroups);
     position += 1;
     const pos = {
@@ -627,17 +658,26 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' 
 }
 
 /*
- * What makes two registrations of one sale the same receipt: the positions
- * and the total. Payment, time and the TSE id are left out on purpose -
- * settling an open balance later is its own business case, not a reason to
- * void and re-issue.
+ * What makes two registrations of one sale the same receipt: the positions,
+ * the total and the means of payment actually tendered (a paid-bill
+ * correction from Cash to Card must reach the fiscal record). Time, the TSE
+ * id, rounding and change are left out; so are the payments of a sale that
+ * still has an open balance - collecting it later is its own business case,
+ * not a reason to void and re-issue.
  */
-function contentDigest(esr) {
+function contentDigest(esr, { withPayments = true } = {}) {
   const positions = (esr.PosA || []).map((row) => {
     const { TS, ...rest } = row;
     return rest;
   });
-  const relevant = { PosA: positions, T: esr.T, TaxA: esr.TaxA };
+  const payRows = esr.PayA || [];
+  const settled = withPayments && !payRows.some((row) => row.PayG === 'open');
+  const tendered = settled
+    ? payRows
+        .filter((row) => !['rounding', 'change', 'open'].includes(row.PayG))
+        .map((row) => ({ PayG: row.PayG, Amt: row.Amt }))
+    : [];
+  const relevant = { PosA: positions, T: esr.T, TaxA: esr.TaxA, PayA: tendered };
   return createHash('sha256').update(JSON.stringify(relevant)).digest('hex');
 }
 

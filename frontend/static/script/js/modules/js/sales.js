@@ -5216,6 +5216,11 @@ PosnicPro.sales.editSale = {
                         saleId = String(SalesDocumentId || '');
                     }
 
+                    /* Corrected paid bills, held-bill and KOT completion are fiscalized too. */
+                    if (response.data && typeof response.data === 'object') {
+                        PosnicPro.sales.warnFiscalRegistration(response.data.efr);
+                    }
+
                     $('#extraDisc').text(0);
                     $('#extraDisc').editable('setValue', 0);
                     /*
@@ -14122,13 +14127,23 @@ $(document).on('focusin click', '#sales_new input[name="addSalesLineItemQty"], #
  * their hand is not (yet) a fiscal receipt: pending ones are resent
  * automatically, a rejected one needs someone to look at Settings >
  * Fiscalization. The EFR's own UserMessage is shown when it sent one - the
- * EFR documentation requires it to be displayed.
+ * EFR documentation requires it to be displayed, also on a registered sale.
  */
 PosnicPro.sales.warnFiscalRegistration = function (efr) {
-    if (!efr || typeof efr !== 'object' || efr.status === 'registered') return;
+    if (!efr || typeof efr !== 'object') return;
     var t = function (key, fallback) {
         return PosnicPro.i18n && PosnicPro.i18n.t ? PosnicPro.i18n.t(key, fallback) : fallback;
     };
+    if (efr.status === 'registered') {
+        if (!efr.message) return;
+        swal({
+            title: t('lang_efr_message_title', 'Message from the fiscal register'),
+            text: String(efr.message),
+            icon: 'info',
+            button: 'Ok',
+        });
+        return;
+    }
     var rejected = efr.status === 'rejected';
     var text = rejected
         ? t('lang_efr_rejected', 'The fiscal register refused this sale. Check Settings > Fiscalization.')
