@@ -317,12 +317,23 @@ async function queueSale(
         now,
         actor: actor && (actor.id || actor.name) ? actor : receipt.saleActor(sale),
         method,
+        // Payments recorded on the sale with their amount and means (invoice payments).
+        intents: Array.isArray(sale.efr_pay_intents) ? sale.efr_pay_intents : [],
       });
     }
     return current;
   }
   if (!current) {
     return insertSaleRow(db, scope, row);
+  }
+  /* Payments of the open balance registered since (NFS=PAY) stay on record:
+     the replacement keeps them open and carries them as settled, so they
+     are counted once, and later payments go on from there. */
+  if ((current.settled_minor || 0) > 0) {
+    const rebased = receipt.rebaseOnSettled(row.body, current.settled_rows, settings);
+    row.body = rebased.body;
+    row.settled_minor = rebased.minor;
+    row.settled_rows = rebased.rows;
   }
   // A correction: the void is held until the replacement exists, and the
   // replacement waits for the void (and is refused if the void is refused).
@@ -358,6 +369,7 @@ async function queueOpenBalancePayment(db, scope, current, next, settings, optio
   const settled = { minor: current.settled_minor || 0, rows: current.settled_rows || [] };
   const delta = receipt.openBalanceSettlement(current.body, next, settled, settings, {
     method: options.method,
+    intents: options.intents,
   });
   if (!delta.minor) {
     return null;
@@ -384,18 +396,63 @@ async function queueOpenBalancePayment(db, scope, current, next, settings, optio
       label: 'open balance',
       operator: body.Tra.ESR.Opr || '',
       body,
+      settled_amount: delta.minor,
+      settled_lines: delta.lines,
       needs_start: needsStart(settings, 'payment'),
     });
   } catch (error) {
     if (error?.code !== 11000) {
       throw error;
     }
+    /* Written before a stop, its progress not: the row says how much it
+       registered (a sale paid further since then must not count as part of
+       it). Progress moves by that, and any remainder gets a row of its own. */
+    const existing = await collection(db).findOne({ _id: id });
+    const paid = paymentOf(existing, settings);
+    const progress = {
+      settled_minor: settled.minor + paid.minor,
+      settled_rows: [...settled.rows, ...paid.lines],
+    };
+    const advanced = await collection(db).updateOne(
+      { _id: current._id, settled_minor: current.settled_minor ?? { $exists: false } },
+      { $set: progress }
+    );
+    if (!advanced.modifiedCount || paid.minor <= 0) {
+      return existing;
+    }
+    const rest = await queueOpenBalancePayment(
+      db,
+      scope,
+      { ...current, ...progress },
+      next,
+      settings,
+      options
+    );
+    return rest || existing;
   }
   await collection(db).updateOne(
     { _id: current._id, settled_minor: current.settled_minor ?? { $exists: false } },
     { $set: { settled_minor: settled.minor + delta.minor, settled_rows: delta.rows } }
   );
   return row;
+}
+
+/* What a PAY row registered: { minor, lines: [{ group, dsc, minor }] }. */
+function paymentOf(row, settings = {}) {
+  if (!row) {
+    return { minor: 0, lines: [] };
+  }
+  if (Array.isArray(row.settled_lines) && Number.isFinite(row.settled_amount)) {
+    return { minor: row.settled_amount, lines: row.settled_lines };
+  }
+  // A row from before these fields: read from its body.
+  const digits = Number.isInteger(settings.currencyDigits) ? settings.currencyDigits : 2;
+  const toMinor = (amount) => Math.round((parseFloat(amount) || 0) * 10 ** digits);
+  const lines = (row.body?.Tra?.ESR?.PayA || [])
+    .filter((pay) => pay.PayG !== 'open')
+    .map((pay) => ({ group: pay.PayG, dsc: pay.Dsc || '', minor: toMinor(pay.Amt) }))
+    .filter((line) => line.minor > 0);
+  return { minor: lines.reduce((sum, line) => sum + line.minor, 0), lines };
 }
 
 /*
@@ -729,9 +786,10 @@ async function queueAbortOf(db, scope, row, body) {
  * `requestId` is the till's own id for this print; a resend with the same id
  * (the answer was lost) resolves to what the first call decided.
  *
- * @returns {Promise<null|{first: object}|{row: object}>} null: nothing to
- *   register; first: the original print of that registration; row: the
- *   duplicate's journal row
+ * @returns {Promise<null|{first: object}|{row: object}|{stale: true}>} null:
+ *   nothing to register; first: the original print of that registration;
+ *   row: the duplicate's journal row; stale: the named registration was
+ *   rejected or replaced
  */
 async function queueReprint(
   db,
@@ -774,8 +832,14 @@ async function queueReprint(
       sale_id: sale,
       state: { $in: [STATE.PENDING, STATE.REGISTERED] },
     });
+    if (!current) {
+      /* That receipt was rejected or replaced since: its print is no print of
+         the standing registration, whose own first print is still to come. */
+      return { stale: true };
+    }
+  } else {
+    current = await activeRegistration(db, scope, sale);
   }
-  current = current || (await activeRegistration(db, scope, sale));
   if (!current) {
     return null;
   }

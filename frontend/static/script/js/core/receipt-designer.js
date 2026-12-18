@@ -575,5 +575,5 @@
         } catch (error) { diagnostic({ stage: 'sale-print-failed', success: false, message: error.message }); if (options.propagateFailure) throw error; PosnicPro.alert('error', error.message || label('Print failed')); return { success: false, printed: printed, dialog: dialog }; }
         finally { activeSale = false; finish(); }
     }
-    PosnicPro.receiptDesigner = { contract: contract, defaults: defaults, standardLayout: standardLayout, render: render, css: css, print: print, printSale: printSale, block: block, fastLines: fastLines, label: label, copy: copy, formatFor: formatFor };
+    PosnicPro.receiptDesigner = { contract: contract, defaults: defaults, standardLayout: standardLayout, render: render, css: css, print: print, printSale: printSale, fiscalBlock: fiscalBlock, block: block, fastLines: fastLines, label: label, copy: copy, formatFor: formatFor };
 }());

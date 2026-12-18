@@ -247,7 +247,7 @@ $(document).on('posnic:branch-changed', function () {
  * or ran out of time is sent again with the same id, so the server registers
  * it once, however often it is resent. It is never dropped unanswered.
  */
-PosnicPro.efrSettings.afterPrint = function (saleId, data) {
+PosnicPro.efrSettings.afterPrint = function (saleId, data, branch) {
     var efr = data && data.efr;
     // No fiscal registration (EFR off) or a refused one: nothing was registered to print.
     if (!efr || typeof efr !== 'object' || efr.status === 'rejected') return;
@@ -256,11 +256,15 @@ PosnicPro.efrSettings.afterPrint = function (saleId, data) {
         // The registration whose receipt this was: the server counts the print against it.
         journalId: efr.journal_id ? String(efr.journal_id) : '',
         requestId: PosnicPro.efrSettings._requestId(),
-        branch: String(PosnicPro.local.get('branch_id_set') || ''),
+        // The branch the sale was printed in (taken before the print began), not the one active now.
+        branch: String(branch || PosnicPro.local.get('branch_id_set') || ''),
         at: Date.now()
     };
     PosnicPro.efrSettings._pending(function (list) { list.push(request); });
-    PosnicPro.efrSettings._sendReprint(request, true);
+    // The server files a request under the branch it is sent from: another branch's waits for it.
+    if (request.branch === String(PosnicPro.local.get('branch_id_set') || '')) {
+        PosnicPro.efrSettings._sendReprint(request, true);
+    }
 };
 
 /*
@@ -270,11 +274,11 @@ PosnicPro.efrSettings.afterPrint = function (saleId, data) {
  * where prints are registered (FR, SE: efr.registers_prints) the cashier is
  * asked first; a cancelled print is no receipt and no duplicate.
  */
-PosnicPro.efrSettings.afterPrintResult = function (saleId, data, result) {
+PosnicPro.efrSettings.afterPrintResult = function (saleId, data, result, branch) {
     if (!result || !(result.success === true || result.printed > 0)) return;
     var efr = data && data.efr;
     if (!result.dialog || !efr || efr.registers_prints !== true) {
-        PosnicPro.efrSettings.afterPrint(saleId, data);
+        PosnicPro.efrSettings.afterPrint(saleId, data, branch);
         return;
     }
     var t = PosnicPro.efrSettings._t;
@@ -287,7 +291,7 @@ PosnicPro.efrSettings.afterPrintResult = function (saleId, data, result) {
         confirmButtonText: t('lang_efr_print_confirm_yes', 'Yes, it printed'),
         cancelButtonText: t('lang_efr_print_confirm_no', 'No')
     }).then(function () {
-        PosnicPro.efrSettings.afterPrint(saleId, data);
+        PosnicPro.efrSettings.afterPrint(saleId, data, branch);
     }, function () { /* not printed: nothing to register */ });
 };
 

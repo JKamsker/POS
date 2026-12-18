@@ -195,6 +195,20 @@ async function recover(db, c, id) {
         },
       }
     );
+    if (!sale.efr || typeof sale.efr !== 'object') {
+      /* The read above can predate the sale's first fiscal snapshot (written
+         by the EFR hook in the meantime): mark it on the stored sale too. */
+      await sales.updateOne(
+        { ...scope(c), _id: id, efr: { $type: 'object' }, 'payment_corrections.id': job.id },
+        {
+          $set: {
+            'efr.dirty': 'edit',
+            'efr.dirty_rev': new ObjectId().toHexString(),
+            updated_date: new Date(),
+          },
+        }
+      );
+    }
     for (const registerId of job.registers) {
       await registers.updateOne(
         { ...scope(c), _id: registerId, payment_correction_locks: job.id },

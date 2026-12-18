@@ -22,6 +22,7 @@
  */
 
 const os = require('node:os');
+const crypto = require('node:crypto');
 const { countryProfile } = require('./efr-countries');
 
 function clean(value, max = 120) {
@@ -39,6 +40,21 @@ function put(target, key, value, max) {
   if (text) {
     target[key] = text;
   }
+}
+
+/*
+ * The id a handheld goes by at the EFR, in Cfg.Dev[].Id and Pos.Dev alike.
+ * Pairing allows 64 characters, the EFR field 40: a longer id keeps its start
+ * and gets a hash of the whole id, so two ids that share 40 characters stay
+ * two devices.
+ */
+function deviceRef(deviceId) {
+  const full = clean(deviceId, 200);
+  if (full.length <= 40) {
+    return full;
+  }
+  const hash = crypto.createHash('sha256').update(full).digest('hex').slice(0, 8);
+  return `${full.slice(0, 31)}-${hash}`;
 }
 
 function softwareVersion() {
@@ -102,7 +118,7 @@ function buildConfig(settings = {}, branch = {}, handsets = [], options = {}) {
     cfg.Dev = (Array.isArray(handsets) ? handsets : [])
       .filter((device) => device && device.device_id && !device.revoked)
       .map((device) => {
-        const dev = { Id: clean(device.device_id, 40) };
+        const dev = { Id: deviceRef(device.device_id) };
         put(dev, 'HW', device.platform || 'Handheld', 60);
         put(dev, 'HWModel', device.model || device.platform || 'Handheld', 60);
         put(dev, 'SW', device.app || 'Posnic', 60);
@@ -114,4 +130,4 @@ function buildConfig(settings = {}, branch = {}, handsets = [], options = {}) {
   return { Cfg: cfg };
 }
 
-module.exports = { buildConfig };
+module.exports = { buildConfig, deviceRef };

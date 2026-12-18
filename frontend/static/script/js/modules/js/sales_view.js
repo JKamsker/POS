@@ -987,6 +987,8 @@ PosnicPro.sales.view = {
         $('.Hide-Disc').show();
         $('.gst-text-value,.print_igst_tax_view,.cgst-text-value,.print_csgst_tax_view').html('');
 
+        // The branch this sale belongs to, kept for the fiscal print report even if the cashier switches meanwhile.
+        var printBranch = String((PosnicPro.local && PosnicPro.local.get('branch_id_set')) || '');
         PosnicPro.get('sales/' + id, function (response) {
             // A failed lookup used to end here in silence, so pressing Print
             // Receipt appeared to do nothing at all. Say what went wrong.
@@ -1014,7 +1016,7 @@ PosnicPro.sales.view = {
                 if (name === 'sale' && PosnicPro.receiptDesigner && !/Return/.test(data.sale_process || '')) {
                     Promise.resolve(PosnicPro.receiptDesigner.printSale(data, PosnicPro.sales.view._layoutOverride, !!isKotHistoryPrint))
                         .then(function (printed) {
-                            if (efrHook) { PosnicPro.efrSettings.afterPrintResult(id, data, printed); }
+                            if (efrHook) { PosnicPro.efrSettings.afterPrintResult(id, data, printed, printBranch); }
                         }, function () { /* failed: nothing printed, nothing to register */ });
                     PosnicPro._printTypeOverride = null;
                     PosnicPro.sales.view._layoutOverride = null;
@@ -1024,13 +1026,18 @@ PosnicPro.sales.view = {
 
                 var contents = $(".print-modal-body").html();
                 var contentone = $(".print-modal-a4-body").html();
+                /* A refund (and every receipt on this classic path) carries the
+                   fiscal register's data too, when the sale has any. */
+                var fiscal = efrHook && PosnicPro.receiptDesigner && PosnicPro.receiptDesigner.fiscalBlock
+                    ? PosnicPro.receiptDesigner.fiscalBlock(data) : '';
+                if (fiscal) { contents += fiscal; contentone += fiscal; }
                 var canvas = document.getElementById("canvasTarget");
                 var img = data.receipt_barcode === true ? canvas.toDataURL("image/png") : '';
 
                 var viewed = PosnicPro.printView(PosnicPro.sales.view._isA4() ? contentone : contents, img);
                 if (efrHook) {
                     Promise.resolve(viewed).then(function (result) {
-                        PosnicPro.efrSettings.afterPrintResult(id, data, result);
+                        PosnicPro.efrSettings.afterPrintResult(id, data, result, printBranch);
                     }, function () { /* failed: nothing printed, nothing to register */ });
                 }
                 // one print only - the next follows the shop setting again

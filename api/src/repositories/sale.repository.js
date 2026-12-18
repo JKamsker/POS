@@ -5325,6 +5325,19 @@ class SalesRepository {
         require('../services/business-item-origin').withOriginalItemFacts(
           saleDocument,
           {
+            /* Fiscal register (EFR): a sale already registered gets its
+               return marked in the same write, so the return reaches the
+               register's journal even if the fiscal hook after the refund
+               fails or never runs (the sweep takes up marked sales). A
+               pending 'edit' mark covers returns too and stays. */
+            ...(saleDocument.efr && typeof saleDocument.efr === 'object'
+              ? {
+                  $set: {
+                    'efr.dirty': saleDocument.efr.dirty === 'edit' ? 'edit' : 'return',
+                    'efr.dirty_rev': new ObjectId().toHexString(),
+                  },
+                }
+              : {}),
             $push: {
               items_return: itemsReturnData,
               return_refund_transactions: {

@@ -2452,6 +2452,9 @@
   "The family needs a product name.": [
     "src/services/item.service.js"
   ],
+  "The fiscal register could not be checked for this cash movement. Try again.": [
+    "src/controllers/registers.controller.js"
+  ],
   "The fiscal register is slow; the receipt is sent in the background.": [
     "src/services/efr-fiscalization.js"
   ],
@@ -2509,6 +2512,9 @@
   ],
   "This action is not enabled for your account. Ask an owner to review Ask Posnic Access & actions and your normal module permissions.": [
     "src/controllers/ask-posnic.controller.js"
+  ],
+  "This cash movement was registered by another fiscal register. Delete it on the till that recorded it.": [
+    "src/controllers/registers.controller.js"
   ],
   "This category details already exist in our system": [
     "src/models/customer-category.model.js",

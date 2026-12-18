@@ -7,7 +7,9 @@ const {
   paymentGroupFor,
   taxGroupFor,
   efrDate,
+  rebaseOnSettled,
 } = require('../src/services/efr-receipt');
+const { deviceRef } = require('../src/services/efr-config');
 
 const cents = (value) => Math.round(Number(value) * 100);
 const sum = (rows, key = 'Amt') => rows.reduce((total, row) => total + cents(row[key]), 0);
@@ -616,10 +618,7 @@ test('a correction is issued by the acting operator', () => {
 
 /* ------------------------------------------------- country-specific extras */
 
-const {
-  buildOpenBalancePayment,
-  openBalanceSettlement,
-} = require('../src/services/efr-receipt');
+const { buildOpenBalancePayment, openBalanceSettlement } = require('../src/services/efr-receipt');
 const { buildConfig } = require('../src/services/efr-config');
 
 test('DE: the handheld that took the order is Pos.Dev, once the EFR knows the devices', () => {
@@ -730,14 +729,27 @@ test('Cfg: company, location and terminal; DE adds TIN and the handhelds, SE the
     { country: 'DE', company_number: '12/345/67890' },
     branch,
     [
-      { device_id: 'HH-7', model: 'Pixel 8', platform: 'android', app: 'captain', app_version: '2.1' },
+      {
+        device_id: 'HH-7',
+        model: 'Pixel 8',
+        platform: 'android',
+        app: 'captain',
+        app_version: '2.1',
+      },
       { device_id: 'HH-8', revoked: true },
     ],
     { version: '1.9.2', hardware }
   ).Cfg;
   assert.equal(de.Cmp.TIN, '12/345/67890');
   assert.deepEqual(de.Dev, [
-    { Id: 'HH-7', HW: 'android', HWModel: 'Pixel 8', SW: 'captain', SWVersion: '2.1', Serial: 'HH-7' },
+    {
+      Id: 'HH-7',
+      HW: 'android',
+      HWModel: 'Pixel 8',
+      SW: 'captain',
+      SWVersion: '2.1',
+      Serial: 'HH-7',
+    },
   ]);
   const se = buildConfig({ country: 'SE', company_number: '373737-3737' }, branch, [], {
     hardware,
@@ -745,4 +757,90 @@ test('Cfg: company, location and terminal; DE adds TIN and the handhelds, SE the
   assert.equal(se.Cmp.Org, '373737-3737');
   // ZZ is not a country code for the header.
   assert.equal(buildConfig({ country: 'ZZ' }, branch, [], { hardware }).Cfg.Cmp.Ctry, undefined);
+});
+
+test('a settlement never uses a bookkeeping group as its tender', () => {
+  const settings = { ...countrySettings('AT'), paymentGroups: { Cash: 'open' } };
+  const unpaid = buildSaleTransaction(
+    sale({ payment_status: 'Unpaid', multi_payment: null }),
+    settings
+  ).body;
+  const partial = buildSaleTransaction(
+    sale({
+      payment_status: 'Partial',
+      partial_balance: 10,
+      payment_mode: 'Card',
+      multi_payment: null,
+    }),
+    settings
+  ).body;
+  const delta = openBalanceSettlement(unpaid, partial, {}, settings, { method: 'Cash' });
+  assert.equal(delta.lines[0].group, 'creditcard');
+  const pay = buildOpenBalancePayment([{ group: 'open', dsc: 'Cash', minor: 1000 }], settings).Tra
+    .ESR;
+  assert.deepEqual(
+    pay.PayA.map((row) => [row.PayG, row.Amt]),
+    [
+      ['creditcard', '10.00'],
+      ['open', '-10.00'],
+    ]
+  );
+});
+
+test('recorded payments each pay their own part of the balance', () => {
+  const settings = countrySettings('AT');
+  const unpaid = buildSaleTransaction(
+    sale({ payment_status: 'Unpaid', multi_payment: null }),
+    settings
+  ).body;
+  const open = cents(unpaid.Tra.ESR.PayA.find((row) => row.PayG === 'open').Amt);
+  const paid = buildSaleTransaction(
+    sale({ payment_mode: 'Cash', multi_payment: null }),
+    settings
+  ).body;
+  const intents = [
+    // Before the receipt was registered: already part of it, pays nothing here.
+    { amount: 1, method: 'Cash', pending_before: open / 100 + 1 },
+    { amount: 4, method: 'Bank transfer', pending_before: open / 100 },
+    { amount: (open - 400) / 100, method: 'Cash', pending_before: (open - 400) / 100 },
+  ];
+  const delta = openBalanceSettlement(unpaid, paid, {}, settings, { method: 'Cash', intents });
+  assert.deepEqual(
+    delta.lines.map((line) => [line.group, line.dsc, line.minor]),
+    [
+      ['creditcard', 'Bank transfer', 400],
+      ['cash', 'Cash', open - 400],
+    ]
+  );
+});
+
+test('a corrected receipt keeps what PAY rows registered open', () => {
+  const body = {
+    Tra: {
+      ESR: {
+        PayA: [
+          { _: 'Pay', Dsc: 'Cash', PayG: 'cash', Amt: '4.00' },
+          { _: 'Pay', Dsc: 'Open balance', PayG: 'open', Amt: '11.00' },
+        ],
+      },
+    },
+  };
+  const rebased = rebaseOnSettled(body, [{ group: 'cash', dsc: 'Cash', minor: 400 }], {
+    currencyDigits: 2,
+  });
+  assert.equal(rebased.minor, 400);
+  assert.deepEqual(
+    rebased.body.Tra.ESR.PayA.map((row) => [row.PayG, row.Amt]),
+    [['open', '15.00']]
+  );
+  assert.equal(body.Tra.ESR.PayA.length, 2, 'the original body is not changed');
+});
+
+test('handheld ids longer than the EFR field stay distinct', () => {
+  const base = 'H'.repeat(40);
+  const a = deviceRef(base + 'A');
+  const b = deviceRef(base + 'B');
+  assert.notEqual(a, b);
+  assert.equal(a.length, 40);
+  assert.equal(deviceRef('HH-1'), 'HH-1');
 });

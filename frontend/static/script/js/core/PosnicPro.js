@@ -3758,7 +3758,11 @@ PosnicPro = {
                print accepted (or not). */
             var rawAnswer;
             var rawResult = new Promise(function (settle) { rawAnswer = settle; });
-            if (data !== 'a4' && window.electronAPI.printer.printReceipt && PosnicPro.receiptData
+            /* ESC/POS is built from the receipt's items and totals only: a
+               receipt with fiscal register data (QR, signature) prints as a
+               page, where that data is part of it. */
+            var fiscalReceipt = /class="rd-block rd-fiscal"/.test(String(contents));
+            if (data !== 'a4' && !fiscalReceipt && window.electronAPI.printer.printReceipt && PosnicPro.receiptData
                 && PosnicPro.printReceiptRaw(contents, rawAnswer)) {
                 return rawResult;
             }

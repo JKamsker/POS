@@ -37,6 +37,7 @@
 
 const { createHash } = require('node:crypto');
 const { countryProfile } = require('./efr-countries');
+const { deviceRef } = require('./efr-config');
 
 const DEFAULT_PAYMENT_GROUP = 'creditcard';
 /* The tax group of money that is no turnover: pay-in, pay-out, float. */
@@ -627,7 +628,15 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '',
   const context = { registeredAt: efrDate(ordered || now, zone) };
   // DE: the handheld that took the order, once the EFR knows it from Cfg.Dev.
   if (settings.inputDevices) {
-    context.device = clean(sale.client?.device_id, 40);
+    const device = deviceRef(sale.client?.device_id);
+    /* A list names the devices the EFR accepted with the last Cfg; a handheld
+       paired since then is left out until the next Cfg names it. */
+    if (
+      device &&
+      (!Array.isArray(settings.inputDevices) || settings.inputDevices.includes(device))
+    ) {
+      context.device = device;
+    }
   }
 
   let position = 0;
@@ -1049,6 +1058,20 @@ function buildReprintTransaction(
 
 const PAY_KEY = '|';
 
+/* Bookkeeping groups: they say what is still owed or given back, not how a
+   payment was made, so a settlement never uses them as its tender. */
+const NOT_TENDER = Object.freeze(['open', 'change', 'rounding']);
+
+function settlementGroup(group, fallback) {
+  if (PAYMENT_GROUPS.includes(group) && !NOT_TENDER.includes(group)) {
+    return group;
+  }
+  if (PAYMENT_GROUPS.includes(fallback) && !NOT_TENDER.includes(fallback)) {
+    return fallback;
+  }
+  return DEFAULT_PAYMENT_GROUP;
+}
+
 function minorOf(rows, digits, keep) {
   const out = new Map();
   for (const row of rows || []) {
@@ -1071,12 +1094,18 @@ function minorOf(rows, digits, keep) {
  * @returns {{ minor: number, lines: { group, dsc, minor }[], rows: object[] }}
  *   minor 0 when nothing new was paid; rows is the new `settled.rows`
  */
-function openBalanceSettlement(registered, next, settled = {}, settings = {}, { method = '' } = {}) {
+function openBalanceSettlement(
+  registered,
+  next,
+  settled = {},
+  settings = {},
+  { method = '', intents = [] } = {}
+) {
   const digits = digitsOf(settings);
   const before = registered?.Tra?.ESR?.PayA || [];
   const after = next?.Tra?.ESR?.PayA || [];
   const isOpen = (row) => row.PayG === 'open';
-  const tendered = (row) => !['open', 'change', 'rounding'].includes(row.PayG);
+  const tendered = (row) => !NOT_TENDER.includes(row.PayG);
   const total = (map) => [...map.values()].reduce((a, b) => a + b, 0);
   const openBefore = total(minorOf(before, digits, isOpen));
   const openAfter = total(minorOf(after, digits, isOpen));
@@ -1093,8 +1122,23 @@ function openBalanceSettlement(registered, next, settled = {}, settings = {}, { 
   const fallback = settings.defaultPaymentGroup || DEFAULT_PAYMENT_GROUP;
   let lines = [];
   const named = clean(method, 60);
-  if (named) {
-    lines = [{ group: paymentGroupFor(named, settings.paymentGroups, fallback), dsc: named, minor }];
+  const recorded = recordedPayments(intents, openBefore, settledMinor, minor, settings, digits);
+  if (recorded.length) {
+    /* Payments recorded with their own amount and means (an invoice
+       payment): each pays its own part of the balance, whichever save
+       registers it, and what none of them covers stays a line of its own. */
+    lines = recorded;
+    const rest = minor - recorded.reduce((sum, line) => sum + line.minor, 0);
+    if (rest > 0) {
+      lines.push({
+        group: settlementGroup(fallback, fallback),
+        dsc: named || 'Payment',
+        minor: rest,
+      });
+    }
+  } else if (named) {
+    const group = paymentGroupFor(named, settings.paymentGroups, fallback);
+    lines = [{ group: settlementGroup(group, fallback), dsc: named, minor }];
   } else {
     // What the sale shows as tendered now, less what the receipt and earlier payments had.
     const was = minorOf(before, digits, tendered);
@@ -1109,11 +1153,105 @@ function openBalanceSettlement(registered, next, settled = {}, settings = {}, { 
     if (lines.reduce((sum, line) => sum + line.minor, 0) !== minor) {
       // The sale's own rows do not add up to what was paid: one line for all of it.
       const main = lines.sort((a, b) => b.minor - a.minor)[0];
-      lines = [{ group: main?.group || fallback, dsc: main?.dsc || 'Payment', minor }];
+      lines = [
+        { group: settlementGroup(main?.group, fallback), dsc: main?.dsc || 'Payment', minor },
+      ];
     }
   }
   const rows = [...(Array.isArray(settled.rows) ? settled.rows : []), ...lines];
   return { minor, lines, rows };
+}
+
+/**
+ * A corrected receipt of a sale whose open balance was partly paid by
+ * NFS=PAY transactions: those payments are on record already, so in the
+ * replacement they stay open (the PAY rows clear that part) instead of
+ * being counted a second time as its tender.
+ *
+ * @param {{ group, dsc, minor }[]} settledRows  what the PAY rows registered
+ * @returns {{ body: object, minor: number, rows: object[] }} the re-based
+ *   body, and how much of it the PAY rows settle
+ */
+function rebaseOnSettled(body, settledRows, settings = {}) {
+  const digits = digitsOf(settings);
+  const esr = body?.Tra?.ESR;
+  const paid = (Array.isArray(settledRows) ? settledRows : []).filter(
+    (row) => row && row.minor > 0
+  );
+  if (!esr || !Array.isArray(esr.PayA) || !paid.length) {
+    return { body, minor: 0, rows: [] };
+  }
+  const pays = esr.PayA.map((row) => ({ ...row, minor: toMinor(row.Amt, digits) }));
+  const takeFrom = (row, want) => {
+    const taken = Math.min(row.minor, want);
+    row.minor -= taken;
+    return taken;
+  };
+  let moved = 0;
+  const rows = [];
+  for (const line of paid) {
+    let want = line.minor;
+    // The same means first, then whatever else the sale shows as tendered.
+    const same = pays.filter(
+      (row) => row.PayG === line.group && (row.Dsc || '') === (line.dsc || '') && row.minor > 0
+    );
+    const other = pays
+      .filter((row) => !NOT_TENDER.includes(row.PayG) && row.minor > 0 && !same.includes(row))
+      .sort((a, b) => b.minor - a.minor);
+    let taken = 0;
+    for (const row of [...same, ...other]) {
+      if (want <= 0) break;
+      const part = takeFrom(row, want);
+      want -= part;
+      taken += part;
+    }
+    if (taken > 0) {
+      moved += taken;
+      rows.push({ group: line.group, dsc: line.dsc, minor: taken });
+    }
+  }
+  if (!moved) {
+    return { body, minor: 0, rows: [] };
+  }
+  const kept = pays.filter((row) => row.PayG === 'open' || row.minor !== 0);
+  const open = kept.find((row) => row.PayG === 'open');
+  if (open) {
+    open.minor += moved;
+  } else {
+    kept.push({ _: 'Pay', Dsc: 'Open balance', PayG: 'open', minor: moved });
+  }
+  const PayA = kept.map(({ minor, ...row }) => ({ ...row, Amt: money(minor, digits) }));
+  return { body: { ...body, Tra: { ...body.Tra, ESR: { ...esr, PayA } } }, minor: moved, rows };
+}
+
+/*
+ * The part of this settlement each recorded payment made. A payment says
+ * how much was still owed before it (pending_before): against the open
+ * balance of the registration that places it, so a payment made before the
+ * receipt was registered (already part of it) pays nothing here.
+ */
+function recordedPayments(intents, openBefore, settledMinor, minor, settings, digits) {
+  const fallback = settings.defaultPaymentGroup || DEFAULT_PAYMENT_GROUP;
+  const lines = [];
+  const from = settledMinor;
+  const to = settledMinor + minor;
+  for (const intent of Array.isArray(intents) ? intents : []) {
+    const amount = toMinor(intent && intent.amount, digits);
+    if (!(amount > 0) || intent.pending_before === undefined || intent.pending_before === null) {
+      continue;
+    }
+    const start = openBefore - toMinor(intent.pending_before, digits);
+    const overlap = Math.min(start + amount, to) - Math.max(start, from);
+    if (overlap > 0) {
+      const dsc = clean(intent.method, 60) || 'Payment';
+      const group = settlementGroup(
+        paymentGroupFor(dsc, settings.paymentGroups, fallback),
+        fallback
+      );
+      lines.push({ group, dsc, minor: overlap });
+    }
+  }
+  return lines;
 }
 
 /**
@@ -1138,7 +1276,7 @@ function buildOpenBalancePayment(lines, settings = {}, { now = new Date(), actor
     ...paid.map((line) => ({
       _: 'Pay',
       Dsc: clean(line.dsc, 60) || 'Payment',
-      PayG: PAYMENT_GROUPS.includes(line.group) ? line.group : DEFAULT_PAYMENT_GROUP,
+      PayG: settlementGroup(line.group, settings.defaultPaymentGroup),
       Amt: money(line.minor, digits),
     })),
     { _: 'Pay', Dsc: 'Open balance', PayG: 'open', Amt: money(-total, digits) },
@@ -1166,6 +1304,7 @@ module.exports = {
   buildNullReceipt,
   buildOpenBalancePayment,
   openBalanceSettlement,
+  rebaseOnSettled,
   contentDigest,
   saleActor,
   efrDate,

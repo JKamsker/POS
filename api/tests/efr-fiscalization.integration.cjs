@@ -42,11 +42,17 @@ before(async () => {
         res.end(JSON.stringify(payload));
       };
       if (req.url === '/state') {
-        return send(200, { State: 'ok', ...(efrState.country ? { Country: efrState.country } : {}) });
+        return send(200, {
+          State: 'ok',
+          ...(efrState.country ? { Country: efrState.country } : {}),
+        });
       }
       if (req.url.startsWith('/cfg')) {
         const refused = efrState.cfgRefuse ? ['e-#INVALID Cmp'] : [];
-        return send(200, { _: 'Cfg', Result: { RC: 'OK', Warning: ['i-updated: Cmp', ...refused] } });
+        return send(200, {
+          _: 'Cfg',
+          Result: { RC: 'OK', Warning: ['i-updated: Cmp', ...refused] },
+        });
       }
       if (efrState.mode === 'down') {
         return res.destroy();
@@ -2071,4 +2077,279 @@ test('training operators and DE input devices reach the receipt', async () => {
   const handheld = await insertSale(de, { client: { device_id: 'HH-1' } });
   await efr.afterSaleSaved(String(handheld._id), de, { db });
   assert.equal(last().PosA[0].Dev, 'HH-1');
+});
+
+test('an AUTO country counts only for the EFR address that reported it', async () => {
+  const context = newScope();
+  const scope = efr.scopeOf(context);
+  efrState.country = 'AT';
+  await efr.writeSettings(db, scope, { enabled: true, url, tl: '001', tt: '1', country: 'auto' });
+  assert.equal((await efr.readSettings(db, scope)).country, 'AT');
+  // Another EFR that does not answer: AT is not assumed for it.
+  await efr.writeSettings(db, scope, { url: 'http://127.0.0.1:9' });
+  assert.equal((await efr.readSettings(db, scope)).country, '');
+  // A late answer about the previous address does not come back.
+  const stale = await efr.readSettings(db, scope);
+  await db
+    .collection('efr_settings')
+    .updateOne({ license: scope.license, branch_id: scope.branchId }, { $set: { url } });
+  await db
+    .collection('efr_settings')
+    .updateOne({ license: scope.license, branch_id: scope.branchId }, { $set: { url: stale.url } });
+  assert.equal((await efr.readSettings(db, scope)).country, '');
+  // Back at the first address: its own detection counts again.
+  await efr.writeSettings(db, scope, { url });
+  assert.equal((await efr.readSettings(db, scope)).country, 'AT');
+});
+
+test('a marked return keeps an edit set on the stored sale since it was read', async () => {
+  const context = newScope();
+  await enable(context, { country: 'HU' });
+  const sale = await insertSale(context);
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const read = await db.collection('sales').findOne({ _id: sale._id });
+  // Another writer marks an edit after the read.
+  await db
+    .collection('sales')
+    .updateOne({ _id: sale._id }, { $set: { 'efr.dirty': 'edit', 'efr.dirty_rev': 'r-edit' } });
+  const flagged = await efr.__test.flagForOrigin(db, read, 'return');
+  assert.equal(flagged.dirty, 'edit');
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.equal(stored.efr.dirty, 'edit');
+  assert.notEqual(stored.efr.dirty_rev, 'r-edit', 'a new revision covers both changes');
+});
+
+test('a PAY row written before a stop moves progress by what it registered', async () => {
+  const context = newScope();
+  await enable(context);
+  const scope = efr.scopeOf(context);
+  const sale = await insertSale(context, {
+    payment_status: 'Unpaid',
+    sales_total: 20,
+    items: [
+      { name: 'Tea', item_quantity: 1, item_price: 20, tax: 10, tax_type: 'inclusive', total: 20 },
+    ],
+  });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const reg = await journal.activeRegistration(db, scope, String(sale._id));
+  // A €10 payment was journaled, then the process stopped before its progress.
+  await db.collection('efr_journal').insertOne({
+    _id: `${reg._id}-pay-0`,
+    license: scope.license,
+    branch_id: scope.branchId,
+    kind: 'payment',
+    sale_id: String(sale._id),
+    depends_on: reg._id,
+    state: 'pending',
+    order: 999999,
+    created_at: new Date(),
+    body: {
+      Tra: {
+        ESR: {
+          NFS: 'PAY',
+          PayA: [
+            { _: 'Pay', Dsc: 'Cash', PayG: 'cash', Amt: '10.00' },
+            { _: 'Pay', Dsc: 'Open balance', PayG: 'open', Amt: '-10.00' },
+          ],
+        },
+      },
+    },
+  });
+  // The sale is paid in full by now: €10 more than the row holds.
+  await db
+    .collection('sales')
+    .updateOne(
+      { _id: sale._id },
+      { $set: { payment_status: 'Paid', partial_balance: 20, payment_pending: 0 } }
+    );
+  await efr.afterSaleSaved(String(sale._id), context, { db, paymentMethod: 'Cash' });
+  const after = await journal.activeRegistration(db, scope, String(sale._id));
+  assert.equal(after.settled_minor, 2000);
+  const rows = await db
+    .collection('efr_journal')
+    .find({ kind: 'payment', sale_id: String(sale._id) })
+    .toArray();
+  assert.equal(rows.length, 2, 'the existing row, and one for the remainder');
+  const rest = rows.find((row) => row._id !== `${reg._id}-pay-0`);
+  assert.equal(rest.settled_amount, 1000);
+});
+
+test('two invoice payments saved at once are each registered with their own method', async () => {
+  const context = newScope();
+  await enable(context);
+  const sale = await insertSale(context, {
+    payment_status: 'Unpaid',
+    sales_total: 10,
+    items: [
+      { name: 'Tea', item_quantity: 1, item_price: 10, tax: 10, tax_type: 'inclusive', total: 10 },
+    ],
+  });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  // Both payments are on the sale before the first hook reads it.
+  await db.collection('sales').updateOne(
+    { _id: sale._id },
+    {
+      $set: { payment_status: 'Paid', partial_balance: 10, payment_pending: 0 },
+      $push: {
+        efr_pay_intents: {
+          $each: [
+            { amount: 4, method: 'Bank transfer', pending_before: 10 },
+            { amount: 6, method: 'Cash', pending_before: 6 },
+          ],
+        },
+      },
+    }
+  );
+  await efr.afterSaleSaved(String(sale._id), context, { db, paymentMethod: 'Bank transfer' });
+  await efr.afterSaleSaved(String(sale._id), context, { db, paymentMethod: 'Cash' });
+  const pays = efrState.calls
+    .filter((call) => call.body?.Tra?.ESR?.NFS === 'PAY')
+    .map((call) => call.body.Tra.ESR.PayA.map((row) => [row.PayG, row.Dsc, row.Amt]));
+  assert.deepEqual(pays, [
+    [
+      ['creditcard', 'Bank transfer', '4.00'],
+      ['cash', 'Cash', '6.00'],
+      ['open', 'Open balance', '-10.00'],
+    ],
+  ]);
+});
+
+test('a corrected sale keeps the payments its PAY rows registered open', async () => {
+  const context = newScope();
+  await enable(context);
+  const scope = efr.scopeOf(context);
+  const tea = {
+    name: 'Tea',
+    item_quantity: 1,
+    item_price: 10,
+    tax: 10,
+    tax_type: 'inclusive',
+    total: 10,
+  };
+  const sale = await insertSale(context, {
+    payment_status: 'Unpaid',
+    sales_total: 10,
+    items: [tea],
+  });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  await db
+    .collection('sales')
+    .updateOne(
+      { _id: sale._id },
+      { $set: { payment_status: 'Partialy Paid', partial_balance: 4, payment_pending: 6 } }
+    );
+  await efr.afterSaleSaved(String(sale._id), context, { db, paymentMethod: 'Cash' });
+  // Another article: a correction of the receipt.
+  await db.collection('sales').updateOne(
+    { _id: sale._id },
+    {
+      $set: {
+        sales_total: 15,
+        payment_pending: 11,
+        items: [tea, { ...tea, name: 'Cake', item_price: 5, total: 5 }],
+      },
+    }
+  );
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const replacement = await journal.activeRegistration(db, scope, String(sale._id));
+  const pay = replacement.body.Tra.ESR.PayA;
+  const open = pay.filter((row) => row.PayG === 'open').map((row) => row.Amt);
+  assert.deepEqual(open, ['15.00'], 'the €4 paid by PAY stays open in the replacement');
+  assert.equal(pay.filter((row) => row.PayG === 'cash').length, 0);
+  assert.equal(replacement.settled_minor, 400);
+});
+
+test('a print of a registration that was rejected since is accepted and records nothing', async () => {
+  const context = newScope();
+  await enable(context, { country: 'FR' });
+  const sale = await insertSale(context);
+  efrState.mode = 'bad';
+  const first = await efr.afterSaleSaved(String(sale._id), context, { db });
+  assert.equal(first.status, 'rejected');
+  efrState.mode = 'ok';
+  await db.collection('sales').updateOne(
+    { _id: sale._id },
+    {
+      $set: {
+        items: [
+          {
+            name: 'Tea',
+            item_quantity: 2,
+            item_price: 3.5,
+            tax: 10,
+            tax_type: 'inclusive',
+            total: 7,
+          },
+        ],
+        sales_total: 7,
+      },
+    }
+  );
+  const second = await efr.afterSaleSaved(String(sale._id), context, { db });
+  assert.notEqual(second.journal_id, first.journal_id);
+  const before = efrState.calls.length;
+  const late = await efr.reprint(String(sale._id), context, null, {
+    db,
+    printedId: first.journal_id,
+  });
+  assert.deepEqual(late, { stale_print: true });
+  assert.equal(efrState.calls.length, before, 'nothing sent');
+  // The standing registration's own first print is still to come.
+  const own = await efr.reprint(String(sale._id), context, null, {
+    db,
+    printedId: second.journal_id,
+  });
+  assert.equal(own.first_print, true);
+});
+
+test('a handheld paired after the last Cfg is not Pos.Dev until the EFR knows it', async () => {
+  const de = newScope();
+  const scope = efr.scopeOf(de);
+  await db.collection('handsets').insertOne({
+    device_id: 'HH-7',
+    branch_id: new ObjectId(de.branchId),
+  });
+  await enable(de, { country: 'DE', send_config: true });
+  await db.collection('handsets').insertOne({
+    device_id: 'HH-8',
+    branch_id: new ObjectId(de.branchId),
+  });
+  const last = () => registers()[registers().length - 1].body.Tra.ESR;
+  const cfgCalls = () => efrState.calls.filter((call) => call.path.startsWith('/cfg'));
+  const sent = cfgCalls().length;
+  const eight = await insertSale(de, { client: { device_id: 'HH-8' } });
+  const prepared = await db.collection('efr_settings').findOne({ branch_id: scope.branchId });
+  assert.deepEqual(prepared.config_result.devices, ['HH-7']);
+  // The retry sees the new handheld and sends Cfg again before the receipt.
+  await efr.retry(db, scope);
+  assert.equal(cfgCalls().length, sent + 1);
+  assert.deepEqual(
+    cfgCalls()
+      .pop()
+      .body.Cfg.Dev.map((dev) => dev.Id),
+    ['HH-7', 'HH-8']
+  );
+  await efr.afterSaleSaved(String(eight._id), de, { db });
+  assert.equal(last().PosA[0].Dev, 'HH-8');
+});
+
+test('a failed Cfg attempt before sending is tried again on the next retry', async () => {
+  const context = newScope();
+  const scope = efr.scopeOf(context);
+  await enable(context, { country: 'AT' });
+  const settings = await efr.readSettings(db, scope);
+  const broken = {
+    collection(name) {
+      if (name === 'handsets') {
+        throw new Error('handsets unreadable');
+      }
+      return db.collection(name);
+    },
+  };
+  await assert.rejects(
+    efr.__test.sendConfig(broken, scope, { ...settings, send_config: true }),
+    /handsets unreadable/
+  );
+  const record = await efr.__test.sendConfig(db, scope, { ...settings, send_config: true });
+  assert.equal(record.ok, true, 'a real attempt, not a cached nothing');
 });

@@ -433,8 +433,15 @@ class RegistersController extends BaseController {
     }
   }
 
-  /* Why this entry's fiscal reversal cannot be sent from here, or null. Never throws. */
+  /* Why this entry's fiscal reversal cannot be sent from here, as
+     { status, message }, or null. Never throws. The delete is then bound to
+     the entry checked here: by its id, or (an entry from before ids existed)
+     by its exact contents at that index. */
   async cashReversalBlocked(efrScope, body) {
+    const unknown = {
+      status: 503,
+      message: 'The fiscal register could not be checked for this cash movement. Try again.',
+    };
     try {
       const { ObjectId } = require('mongodb');
       const registerId = body.register_id || body.cash_register_id;
@@ -454,6 +461,11 @@ class RegistersController extends BaseController {
       if (!entry) {
         return null;
       }
+      if (entry.entry_id) {
+        body.entry_id = entry.entry_id;
+      } else {
+        body.expected_entry = entry;
+      }
       for (const [amount, field, direction] of [
         [entry.cashin_amount, 'efr_in', 'in'],
         [entry.cashout_amount, 'efr_out', 'out'],
@@ -465,14 +477,21 @@ class RegistersController extends BaseController {
           reverses: entry[field] || '',
           reversesReference: cashReference(registerId, entry.entry_id, direction),
         });
-        if (!verdict.ok) {
-          return 'This cash movement was registered by another fiscal register. Delete it on the till that recorded it.';
+        if (verdict && verdict.reason === 'unknown') {
+          return unknown;
+        }
+        if (!verdict || !verdict.ok) {
+          return {
+            status: 409,
+            message:
+              'This cash movement was registered by another fiscal register. Delete it on the till that recorded it.',
+          };
         }
       }
       return null;
     } catch (error) {
       console.error('[efr] cash reversal check failed:', error.message);
-      return null;
+      return unknown;
     }
   }
 
@@ -488,7 +507,7 @@ class RegistersController extends BaseController {
          here, so it is not deleted here either. */
       const blocked = await this.cashReversalBlocked(efrScope, req.body);
       if (blocked) {
-        return this.error(res, blocked, 409);
+        return this.error(res, blocked.message, blocked.status);
       }
       const result = await this.service.deleteCashInOut(req.body);
 

@@ -228,7 +228,10 @@ function operatorList(value) {
  */
 function resolveCountry(values) {
   const choice = String(values.country || '').toUpperCase();
-  const detected = String(values.efr_country || '').toUpperCase();
+  /* A country the EFR at another address reported says nothing about this
+     one: the detection counts only for the URL it was asked at. */
+  const detected =
+    values.efr_country_url === values.url ? String(values.efr_country || '').toUpperCase() : '';
   const country = choice === AUTO ? (COUNTRIES[detected] ? detected : '') : choice;
   return { ...values, country, country_choice: choice };
 }
@@ -313,18 +316,23 @@ async function checkCountry(db, scope, settings, { force = false, state = null }
       timeoutMs: Math.min(settings.timeout_ms, 5000),
     }).state());
   const country = answer && answer.reachable ? String(answer.country || '') : '';
-  if (country && country !== settings.efr_country) {
-    await db
-      .collection(SETTINGS)
-      .updateOne(
-        { license: scope.license, branch_id: scope.branchId },
-        { $set: { efr_country: country, efr_country_at: new Date() } }
-      );
+  const sameUrl = settings.efr_country_url === settings.url;
+  if (country && (country !== settings.efr_country || !sameUrl)) {
+    /* Only while the branch still points at the EFR that answered: a late
+       answer from the previous address must not come back as this one's. */
+    await db.collection(SETTINGS).updateOne(
+      { license: scope.license, branch_id: scope.branchId, url: settings.url },
+      {
+        $set: { efr_country: country, efr_country_url: settings.url, efr_country_at: new Date() },
+      }
+    );
   }
-  return country || settings.efr_country || '';
+  // A failed check keeps the country this same EFR reported before.
+  return country || (sameUrl ? settings.efr_country || '' : '');
 }
 
 const configSent = new Map();
+const configSending = new Map();
 
 async function branchHandsets(db, scope) {
   const { ObjectId } = require('mongodb');
@@ -339,42 +347,84 @@ async function branchHandsets(db, scope) {
     .toArray();
 }
 
+/* Which EFR terminal a Cfg went to. */
+function configTarget(settings) {
+  return `${settings.url}|${settings.tl}|${settings.tt}`;
+}
+
+function sameDevices(a, b) {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
 /*
- * POST /cfg with what Posnic knows about the branch, once per process start
- * (and on every settings save). The outcome is kept for the settings page.
+ * POST /cfg with what Posnic knows about the branch, once per process start,
+ * on every settings save, and again when the paired handhelds change. The
+ * outcome is kept for the settings page and names the devices the EFR knows.
  */
 async function sendConfig(db, scope, settings, { force = false } = {}) {
   if (!settings.send_config) {
     return null;
   }
   const key = scopeKey(scope);
-  if (!force && configSent.has(key)) {
-    return configSent.get(key);
+  // One submission at a time: a second caller waits for the first.
+  const running = configSending.get(key);
+  if (running) {
+    return running;
   }
-  configSent.set(key, null);
-  const body = buildConfig(settings, await loadBranch(db, scope), await branchHandsets(db, scope));
-  const client = createEfrClient({ url: settings.url, timeoutMs: effectiveTimeout(settings) });
-  const outcome = await client.config(body);
-  const record = {
-    ok: outcome.ok,
-    at: new Date(),
-    warnings: outcome.warnings,
-    errors: outcome.errors,
-    devices: (body.Cfg.Dev || []).map((dev) => dev.Id),
-  };
-  if (outcome.status === 0) {
-    // Not reachable: tried again on the next drain.
-    configSent.delete(key);
-  } else {
-    configSent.set(key, record);
-  }
-  await db
-    .collection(SETTINGS)
-    .updateOne(
-      { license: scope.license, branch_id: scope.branchId },
-      { $set: { config_result: record } }
+  const attempt = (async () => {
+    const body = buildConfig(
+      settings,
+      await loadBranch(db, scope),
+      await branchHandsets(db, scope)
     );
-  return record;
+    const devices = (body.Cfg.Dev || []).map((dev) => dev.Id);
+    const target = configTarget(settings);
+    const done = configSent.get(key);
+    if (!force && done && done.target === target && sameDevices(done.devices, devices)) {
+      return done;
+    }
+    const client = createEfrClient({ url: settings.url, timeoutMs: effectiveTimeout(settings) });
+    const outcome = await client.config(body);
+    const record = {
+      ok: outcome.ok,
+      at: new Date(),
+      warnings: outcome.warnings,
+      errors: outcome.errors,
+      devices,
+      target,
+    };
+    if (outcome.status === 0) {
+      // Not reachable: tried again on the next drain.
+      configSent.delete(key);
+    } else {
+      configSent.set(key, record);
+    }
+    await db
+      .collection(SETTINGS)
+      .updateOne(
+        { license: scope.license, branch_id: scope.branchId },
+        { $set: { config_result: record } }
+      );
+    return record;
+  })();
+  configSending.set(key, attempt);
+  try {
+    return await attempt;
+  } finally {
+    configSending.delete(key);
+  }
+}
+
+/* DE Pos.Dev: only devices the EFR accepted with the last Cfg to this terminal. */
+function acceptedDevices(settings) {
+  if (!settings.send_config || !countryProfile(settings.country).inputDevice) {
+    return false;
+  }
+  const result = settings.config_result;
+  if (!result || !result.ok || result.target !== configTarget(settings)) {
+    return false;
+  }
+  return Array.isArray(result.devices) ? result.devices : [];
 }
 
 function receiptSettings(settings, branch = {}) {
@@ -392,8 +442,8 @@ function receiptSettings(settings, branch = {}) {
     operatorTins: settings.operator_tins,
     operatorSsns: settings.operator_ssns,
     trainingOperators: settings.training_operators || [],
-    // DE Pos.Dev only once the EFR knows the devices (sent with Cfg.Dev).
-    inputDevices: Boolean(settings.send_config && countryProfile(settings.country).inputDevice),
+    // DE Pos.Dev only for devices the EFR knows (accepted with Cfg.Dev).
+    inputDevices: acceptedDevices(settings),
     currencyDigits: digits,
     timeZone: (branch && branch.time_zone) || '',
   };
@@ -1155,11 +1205,25 @@ async function flagForOrigin(db, sale, reason) {
   if (!sale.efr || typeof sale.efr !== 'object') {
     return null;
   }
-  const dirty = sale.efr.dirty === 'edit' ? 'edit' : reason;
   const rev = newRevision();
-  // Only the mark: the snapshot read earlier must not replace a newer one.
-  await writeSaleFields(db, sale._id, { 'efr.dirty': dirty, 'efr.dirty_rev': rev });
-  return { ...sale.efr, dirty, dirty_rev: rev };
+  /* Only the mark: the snapshot read earlier must not replace a newer one.
+     Which mark wins is decided on the stored sale, so an 'edit' set since
+     the caller read it is kept (with the new revision, so it covers both). */
+  const filter = { ...saleFilter(sale._id), efr: { $type: 'object' } };
+  const pipeline = fiscalWritePipeline({ 'efr.dirty_rev': rev });
+  pipeline.push({
+    $set: { 'efr.dirty': { $cond: [{ $eq: ['$efr.dirty', 'edit'] }, 'edit', reason] } },
+  });
+  const answer = await db
+    .collection('sales')
+    .findOneAndUpdate(filter, pipeline, { returnDocument: 'after', projection: { efr: 1 } });
+  const stored = answer && answer.value !== undefined ? answer.value : answer;
+  if (!stored) {
+    return null;
+  }
+  const { enqueue } = require('../sync/outbox');
+  await enqueue({ collection: 'sales', documentId: filter._id, reason: 'efr' }, db);
+  return { ...sale.efr, dirty: stored.efr.dirty, dirty_rev: rev };
 }
 
 /**
@@ -1451,16 +1515,10 @@ async function beforeSaleReturned(
   if (!saleId || !scope) {
     return null;
   }
-  let db;
-  let settings;
-  try {
-    db = givenDb || (await require('../models/base.model').getDb());
-    settings = await readSettings(db, scope);
-  } catch (error) {
-    // Whether the shop fiscalizes cannot be told: the refund is not held up for it.
-    console.warn('[efr] settings unreadable before a refund:', error.message);
-    return null;
-  }
+  /* Unreadable settings do not tell that the shop does not fiscalize: the
+     error reaches the caller, which asks for the refund to be tried again. */
+  const db = givenDb || (await require('../models/base.model').getDb());
+  const settings = await readSettings(db, scope);
   if (!settings.enabled || !mayRecover(db)) {
     return null;
   }
@@ -1573,6 +1631,8 @@ async function afterSaleReturned(
       await sweep(db, scope, settings, branch);
     }
     const last = await queueReturns(db, scope, fresh, prepared);
+    // The refund's own mark is taken up now; one set since (or an 'edit') stays.
+    await clearReturnMark(db, fresh);
     const touched = await drainScope(db, scope, settings);
     if (!last) {
       return null;
@@ -1580,6 +1640,23 @@ async function afterSaleReturned(
     return snapshotOf(last, touched).snapshot;
   });
   return withinBudget(work, budgetMs);
+}
+
+/* Clear a 'return' mark once the journal holds the sale's returns: only the
+   mark read with the sale (same revision), never a newer one. */
+async function clearReturnMark(db, sale) {
+  const efr = sale && sale.efr;
+  if (!efr || typeof efr !== 'object' || efr.dirty !== 'return' || !efr.dirty_rev) {
+    return;
+  }
+  const filter = { ...saleFilter(sale._id), 'efr.dirty': 'return', 'efr.dirty_rev': efr.dirty_rev };
+  const pipeline = fiscalWritePipeline({});
+  pipeline.push({ $unset: ['efr.dirty', 'efr.dirty_rev'] });
+  const result = await db.collection('sales').updateOne(filter, pipeline);
+  if (result.modifiedCount) {
+    const { enqueue } = require('../sync/outbox');
+    await enqueue({ collection: 'sales', documentId: filter._id, reason: 'efr' }, db);
+  }
 }
 
 const EVENT_KINDS = ['opening', 'cash_in', 'cash_out', 'z', 'x', 'login', 'logout', 'null'];
@@ -1698,8 +1775,9 @@ async function canReverseCash(context, reference, { db: givenDb } = {}) {
     const { route } = await reversalRoute(db, scope, settings, reference);
     return route === 'elsewhere' ? { ok: false, reason: 'elsewhere' } : { ok: true };
   } catch (error) {
+    // Unknown is not "nothing to reverse": the caller asks to try again.
     console.warn('[efr] cash reversal route unknown:', error.message);
-    return { ok: true };
+    return { ok: false, reason: 'unknown' };
   }
 }
 
@@ -1818,6 +1896,10 @@ async function reprint(
     if (!queued) {
       return null;
     }
+    if (queued.stale) {
+      // The printed receipt is no longer the sale's registration: nothing to record.
+      return { stale_print: true };
+    }
     if (queued.first) {
       // The registration's own receipt: printed for the first time, no duplicate.
       return { ...journal.saleSnapshot(queued.first), first_print: true };
@@ -1896,11 +1978,11 @@ async function status(db, scope) {
     journal.recent(db, scope, { limit: 20 }),
   ]);
   const efr = state ? reachability(state) : null;
-  let efrCountry = settings.efr_country || '';
+  let efrCountry = settings.efr_country_url === settings.url ? settings.efr_country || '' : '';
   if (state && state.reachable) {
-    efrCountry = await quietly('country check', () =>
-      checkCountry(db, scope, settings, { state })
-    ) || efrCountry;
+    efrCountry =
+      (await quietly('country check', () => checkCountry(db, scope, settings, { state }))) ||
+      efrCountry;
   }
   const choice = settings.country_choice || '';
   const country = choice === AUTO ? (COUNTRIES[efrCountry] ? efrCountry : '') : settings.country;
@@ -1912,9 +1994,7 @@ async function status(db, scope) {
     country_choice: choice,
     efr_country: efrCountry,
     // A fixed country that is not the one the EFR was built for.
-    country_mismatch: Boolean(
-      choice && choice !== AUTO && efrCountry && efrCountry !== choice
-    ),
+    country_mismatch: Boolean(choice && choice !== AUTO && efrCountry && efrCountry !== choice),
     config: settings.send_config ? settings.config_result || null : null,
     profile: {
       name: profile.name,
@@ -1969,6 +2049,8 @@ async function decorateForPrint(sale) {
 }
 
 module.exports = {
+  // Internals the integration tests drive directly.
+  __test: { flagForOrigin, sendConfig },
   decorateForPrint,
   DEFAULTS,
   SETTINGS,

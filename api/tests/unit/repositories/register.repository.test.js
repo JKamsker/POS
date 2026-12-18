@@ -502,6 +502,23 @@ describe('RegisterRepository', () => {
       expect(r.status).toBe(false);
       expect(col.updateOne).not.toHaveBeenCalled();
     });
+    test('an old entry is removed only while it is still the one that was checked', async () => {
+      const checked = { cashin_amount: 50, efr_in: 'j-1' };
+      col.findOneAndUpdate = jest.fn().mockResolvedValue(null);
+      col.findOne = jest.fn().mockResolvedValue({ _id: FAKE_ID });
+      modelMock.getCollection = jest.fn().mockResolvedValue(col);
+      const r = await repo.deleteCashInOut({
+        register_id: FAKE_ID,
+        index: 0,
+        expected_entry: checked,
+      });
+      expect(col.findOneAndUpdate.mock.calls[0][0]).toEqual(
+        expect.objectContaining({ 'cashInOutDetail.0': checked })
+      );
+      expect(r.status).toBe(false);
+      expect(r.statusCode).toBe(409);
+      expect(r.message).toMatch(/cash entry has changed/);
+    });
     test('returns error on exception', async () => {
       modelMock.getCollection = jest.fn().mockRejectedValue(new Error('fail'));
       const r = await repo.deleteCashInOut({ register_id: FAKE_ID, index: 0 });

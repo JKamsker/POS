@@ -843,7 +843,12 @@ class RegisterRepository {
         if (!Number.isInteger(index) || index < 0) {
           return { status: false, statusCode: 400, data: '', message: 'Invalid cash entry' };
         }
-        match = { [`cashInOutDetail.${index}`]: { $exists: true, $ne: null } };
+        /* The entry the caller checked, if it says which: an index alone can
+           point at another entry once a concurrent delete shifted the list. */
+        match =
+          data.expected_entry && typeof data.expected_entry === 'object'
+            ? { [`cashInOutDetail.${index}`]: data.expected_entry }
+            : { [`cashInOutDetail.${index}`]: { $exists: true, $ne: null } };
         // Everything before the index, then everything after it.
         change = [
           {
@@ -870,11 +875,15 @@ class RegisterRepository {
       });
       const previous = before && before.value !== undefined ? before.value : before;
       if (!previous) {
+        // The session is still ours, so the entry itself changed or is gone.
+        const ours = await collection.findOne(filter, { projection: { _id: 1 } });
         return {
           status: false,
           statusCode: 409,
           data: '',
-          message: ERROR_MESSAGES.REGISTER_SESSION_LOCKED,
+          message: ours
+            ? 'This cash entry has changed. Reload the register and try again.'
+            : ERROR_MESSAGES.REGISTER_SESSION_LOCKED,
         };
       }
       const entries = previous.cashInOutDetail || [];

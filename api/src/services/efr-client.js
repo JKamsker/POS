@@ -243,9 +243,8 @@ function createEfrClient(config = {}, { transport = globalThis.fetch } = {}) {
       try {
         const answer = await call('GET', '/state');
         const out = { reachable: answer.status === 200, status: answer.status };
-        const country = String(answer.payload?.Country || '')
-          .trim()
-          .toUpperCase();
+        const reported = answer.payload ? answer.payload.Country : '';
+        const country = typeof reported === 'string' ? reported.trim().toUpperCase() : '';
         if (out.reachable && /^[A-Z]{2}$/.test(country)) {
           out.country = country;
         }
