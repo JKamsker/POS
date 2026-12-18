@@ -1,5 +1,6 @@
 const { recordedUserName } = require('../utils/recorded-user-name');
 const { reportableSales, reportSaleTotal } = require('../helpers/reportable-sales');
+const { saleBusinessDateBetween } = require('../helpers/sale-business-date');
 const pricingAuthority = require('../services/pricing-authority');
 const Money = require('../utils/currency');
 const serviceLine = require('../utils/service-line');
@@ -2973,8 +2974,9 @@ class SalesRepository {
         ...reportableSales(),
       };
 
+      // Filed by business date: a sale fiscalized late stays on its own day.
       const secondClause = {
-        updated_date: { $gte: fromDate, $lte: toDate },
+        ...saleBusinessDateBetween(fromDate, toDate),
         'items.tax_amount': { $gt: 0 },
         ...(BaseModel.license ? { license: BaseModel.license } : {}),
       };

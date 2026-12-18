@@ -43,6 +43,7 @@ const receipt = require('./efr-receipt');
 const { COUNTRIES, countryProfile } = require('./efr-countries');
 const journal = require('./efr-fiscal-journal');
 const { installationTag } = require('../utils/installation-tag');
+const { fiscalWritePipeline } = require('../helpers/sale-business-date');
 
 const { PAYMENT_GROUPS, DEFAULT_PAYMENT_GROUP, DEFAULT_NON_TAXABLE_GROUP } = receipt;
 /* The sale's own operator: id and name of one person (efr-receipt.saleActor). */
@@ -420,11 +421,13 @@ function saleFilter(saleId) {
  * Every write of a fiscal outcome onto a sale moves its updated_date: the
  * sync agent finds changed sales by updated_date, so without it the fiscal
  * number would never reach the cloud or the branch's other tills. The sync
- * outbox (a till-only accelerator) is told as well.
+ * outbox (a till-only accelerator) is told as well. The date the sale had
+ * before is kept for reports (see helpers/sale-business-date.js), so a late
+ * registration does not move the sale to another day's tax report.
  */
 async function writeSaleFields(db, saleId, fields) {
   const filter = saleFilter(saleId);
-  await db.collection('sales').updateOne(filter, { $set: { ...fields, updated_date: new Date() } });
+  await db.collection('sales').updateOne(filter, fiscalWritePipeline(fields));
   const { enqueue } = require('../sync/outbox');
   await enqueue({ collection: 'sales', documentId: filter._id, reason: 'efr' }, db);
 }

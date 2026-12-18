@@ -834,6 +834,54 @@ test('the fiscal outcome moves updated_date, so sales sync carries it', async ()
   assert.ok(stored.updated_date.getTime() > sale.updated_date.getTime() + 30 * 60 * 1000);
 });
 
+test('a late fiscal outcome keeps the sale on its own day in reports', async () => {
+  const { saleBusinessDate, saleBusinessDateBetween } = require('../src/helpers/sale-business-date');
+  const context = newScope();
+  await enable(context);
+  const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const sale = await insertSale(context, { updated_date: yesterday });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  // A second fiscal write (e.g. a reprint or a late snapshot) keeps the same day.
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+
+  const reportDate = async () => {
+    const [row] = await db
+      .collection('sales')
+      .aggregate([{ $match: { _id: sale._id } }, { $project: { d: saleBusinessDate() } }])
+      .toArray();
+    return row.d;
+  };
+  const stored = await db.collection('sales').findOne({ _id: sale._id });
+  assert.ok(stored.updated_date.getTime() > yesterday.getTime() + 60 * 60 * 1000, 'sync marker moved');
+  assert.equal(stored.efr_business_date.getTime(), yesterday.getTime());
+  assert.equal((await reportDate()).getTime(), yesterday.getTime());
+
+  const dayOf = (date) => [new Date(date.getTime() - 60 * 1000), new Date(date.getTime() + 60 * 1000)];
+  const inRange = (from, to) =>
+    db.collection('sales').countDocuments({ _id: sale._id, ...saleBusinessDateBetween(from, to) });
+  assert.equal(await inRange(...dayOf(yesterday)), 1);
+  assert.equal(await inRange(...dayOf(stored.updated_date)), 0);
+
+  // Any other write moves updated_date off the stamp; reports follow it again.
+  const edited = new Date();
+  await db.collection('sales').updateOne({ _id: sale._id }, { $set: { updated_date: edited } });
+  assert.equal((await reportDate()).getTime(), edited.getTime());
+  assert.equal(await inRange(...dayOf(yesterday)), 0);
+  assert.equal(await inRange(...dayOf(edited)), 1);
+});
+
+test('a sale never fiscalized is reported by updated_date', async () => {
+  const { saleBusinessDate } = require('../src/helpers/sale-business-date');
+  const context = newScope();
+  const when = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const sale = await insertSale(context, { updated_date: when });
+  const [row] = await db
+    .collection('sales')
+    .aggregate([{ $match: { _id: sale._id } }, { $project: { d: saleBusinessDate() } }])
+    .toArray();
+  assert.equal(row.d.getTime(), when.getTime());
+});
+
 test('an edit on another till is marked on the sale; the till that made it corrects it', async () => {
   const context = newScope();
   const scope = await enable(context);
