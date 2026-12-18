@@ -433,12 +433,63 @@ class RegistersController extends BaseController {
     }
   }
 
+  /* Why this entry's fiscal reversal cannot be sent from here, or null. Never throws. */
+  async cashReversalBlocked(efrScope, body) {
+    try {
+      const { ObjectId } = require('mongodb');
+      const registerId = body.register_id || body.cash_register_id;
+      if (!ObjectId.isValid(String(registerId || ''))) {
+        return null;
+      }
+      const collection = await this.registerModel.getCollection('cashregister');
+      const register = await collection.findOne(
+        { _id: new ObjectId(String(registerId)) },
+        { projection: { cashInOutDetail: 1 } }
+      );
+      const entries = (register && register.cashInOutDetail) || [];
+      const entryId = typeof body.entry_id === 'string' ? body.entry_id.trim() : '';
+      const entry = entryId
+        ? entries.find((row) => row && row.entry_id === entryId)
+        : entries[Number(body.index)];
+      if (!entry) {
+        return null;
+      }
+      for (const [amount, field, direction] of [
+        [entry.cashin_amount, 'efr_in', 'in'],
+        [entry.cashout_amount, 'efr_out', 'out'],
+      ]) {
+        if (!(parseFloat(amount) > 0)) {
+          continue;
+        }
+        const verdict = await efr.canReverseCash(efrScope, {
+          reverses: entry[field] || '',
+          reversesReference: cashReference(registerId, entry.entry_id, direction),
+        });
+        if (!verdict.ok) {
+          return 'This cash movement was registered by another fiscal register. Delete it on the till that recorded it.';
+        }
+      }
+      return null;
+    } catch (error) {
+      console.error('[efr] cash reversal check failed:', error.message);
+      return null;
+    }
+  }
+
   // Delete cash in/out entry
   async deleteCashInOut(req, res) {
     try {
       await this.setRequestContext(req);
       const efrScope = efrScopeOf(req);
       req.body.lock_device_id = getRequestDeviceId(req);
+      /* A pay-in/out that went to a fiscal register is reversed there when
+         its entry is deleted. One registered by another till (or by a
+         register this branch no longer points at) cannot be reversed from
+         here, so it is not deleted here either. */
+      const blocked = await this.cashReversalBlocked(efrScope, req.body);
+      if (blocked) {
+        return this.error(res, blocked, 409);
+      }
       const result = await this.service.deleteCashInOut(req.body);
 
       if (result.status === true) {

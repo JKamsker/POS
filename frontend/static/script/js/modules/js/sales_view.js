@@ -1014,7 +1014,7 @@ PosnicPro.sales.view = {
                 if (name === 'sale' && PosnicPro.receiptDesigner && !/Return/.test(data.sale_process || '')) {
                     Promise.resolve(PosnicPro.receiptDesigner.printSale(data, PosnicPro.sales.view._layoutOverride, !!isKotHistoryPrint))
                         .then(function (printed) {
-                            if (efrHook && printed && (printed.success === true || printed.printed > 0)) { PosnicPro.efrSettings.afterPrint(id, data); }
+                            if (efrHook) { PosnicPro.efrSettings.afterPrintResult(id, data, printed); }
                         }, function () { /* failed: nothing printed, nothing to register */ });
                     PosnicPro._printTypeOverride = null;
                     PosnicPro.sales.view._layoutOverride = null;
@@ -1030,7 +1030,7 @@ PosnicPro.sales.view = {
                 var viewed = PosnicPro.printView(PosnicPro.sales.view._isA4() ? contentone : contents, img);
                 if (efrHook) {
                     Promise.resolve(viewed).then(function (result) {
-                        if (result && (result.success === true || result.printed > 0)) { PosnicPro.efrSettings.afterPrint(id, data); }
+                        PosnicPro.efrSettings.afterPrintResult(id, data, result);
                     }, function () { /* failed: nothing printed, nothing to register */ });
                 }
                 // one print only - the next follows the shop setting again

@@ -177,7 +177,9 @@ async function recover(db, c, id) {
              the change itself, so a stop before the fiscal call, a replay or a
              completion through read() still reaches the fiscal register: its
              sweep takes up every sale marked so. */
-          ...(sale.efr && typeof sale.efr === 'object' ? { 'efr.dirty': 'edit' } : {}),
+          ...(sale.efr && typeof sale.efr === 'object'
+            ? { 'efr.dirty': 'edit', 'efr.dirty_rev': new ObjectId().toHexString() }
+            : {}),
         },
         $push: {
           payment_corrections: {

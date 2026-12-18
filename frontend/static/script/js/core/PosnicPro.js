@@ -3440,7 +3440,9 @@ PosnicPro = {
      * Returns false if it cannot handle this receipt, in which case printView
      * carries on down the HTML path. A receipt has to come out either way.
      */
-    printReceiptRaw: function (contents) {
+    /* `report`, when given, learns what the printers said: { success, printed }. */
+    printReceiptRaw: function (contents, report) {
+        var tell = typeof report === 'function' ? report : function () {};
         /*
          * The two paper settings can disagree - an older shop has a print type
          * but no width, and either can be edited alone. ESC/POS is for rolls,
@@ -3656,12 +3658,16 @@ PosnicPro = {
                         ? PosnicPro.i18n.t('lang_sent_to_printer', 'Sent to printer') + ': ' + where
                         : PosnicPro.i18n.t('lang_sent_to_printer', 'Sent to printer'));
                 }
+                var count = Number(result.printed);
+                tell({ success: true, printed: isNaN(count) ? 1 : count });
             } else {
                 PosnicPro.alert(result && result.pending ? 'warning' : 'error', (result && result.error) ? result.error : 'Print failed');
+                tell({ success: false, printed: 0 });
             }
         })
         .catch(function (err) {
             PosnicPro.alert('error', (err && err.message) ? err.message : PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+            tell({ success: false, printed: 0 });
         });
 
         return true;
@@ -3748,10 +3754,13 @@ PosnicPro = {
              * it is a real page, the layout is a page layout, and it prints
              * correctly today.
              */
+            /* The raw path answers once the printers have: only then is the
+               print accepted (or not). */
+            var rawAnswer;
+            var rawResult = new Promise(function (settle) { rawAnswer = settle; });
             if (data !== 'a4' && window.electronAPI.printer.printReceipt && PosnicPro.receiptData
-                && PosnicPro.printReceiptRaw(contents)) {
-                // Handed to the raw path, which reports its own failures.
-                return Promise.resolve({ success: true });
+                && PosnicPro.printReceiptRaw(contents, rawAnswer)) {
+                return rawResult;
             }
 
             let printUrl = PosnicPro.local.get('print_url');
@@ -3882,7 +3891,8 @@ PosnicPro = {
                 try {
                     frameWindow.focus();
                     frameWindow.print();
-                    return { success: true };
+                    // A browser dialog: whether the person printed or cancelled is not known.
+                    return { success: true, dialog: true };
                 } catch (e) {
                     PosnicPro.alert('error', PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
                     return { success: false };

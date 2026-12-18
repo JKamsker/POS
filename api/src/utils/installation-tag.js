@@ -63,12 +63,17 @@ async function installationTag(db) {
  * (adoptUnresolved, run by the fiscal sweep). Never throws.
  */
 const UNRESOLVED = 'installation_unresolved';
+/* Notes that could not be written (the database was failing too): kept in this
+   process and written by the next adoption run. */
+const unwritten = new WeakMap();
+/* A note whose sale is not there yet may belong to an insert still under way. */
+const NOTE_GRACE_MS = 60 * 60 * 1000;
 
 async function noteUnresolved(db, saleId) {
+  if (!db || typeof db.collection !== 'function' || !saleId) {
+    return;
+  }
   try {
-    if (!db || typeof db.collection !== 'function' || !saleId) {
-      return;
-    }
     await db
       .collection(UNRESOLVED)
       .updateOne(
@@ -77,22 +82,50 @@ async function noteUnresolved(db, saleId) {
         { upsert: true }
       );
   } catch (error) {
-    /* no note rather than a failed sale */
+    // No note rather than a failed sale; remembered here so it is written later.
+    if (!unwritten.has(db)) {
+      unwritten.set(db, new Map());
+    }
+    unwritten.get(db).set(String(saleId), new Date());
   }
 }
 
-/** Stamp this installation's unresolved sales now that its code is known. */
+/**
+ * Stamp this installation's unresolved sales now that its code is known.
+ * The stamp moves updated_date (so it syncs) but keeps the sale's business
+ * date (helpers/sale-business-date.js): it is not a new settlement. A note
+ * is removed once its sale carries a stamp; one whose sale is not there yet
+ * is kept for a while, as its insert may still be under way.
+ */
 async function adoptUnresolved(db, tag) {
   if (!tag) {
     return 0;
   }
+  const late = unwritten.get(db);
+  if (late && late.size) {
+    for (const [saleId, at] of [...late.entries()]) {
+      await db
+        .collection(UNRESOLVED)
+        .updateOne(
+          { _id: saleId },
+          { $setOnInsert: { _id: saleId, created_at: at } },
+          { upsert: true }
+        );
+      late.delete(saleId);
+    }
+  }
   const { ObjectId } = require('mongodb');
-  const notes = await db.collection(UNRESOLVED).find({}).limit(500).toArray();
+  const { fiscalWritePipeline } = require('../helpers/sale-business-date');
+  const notes = await db
+    .collection(UNRESOLVED)
+    .find({})
+    .sort({ created_at: 1 })
+    .limit(500)
+    .toArray();
+  let stamped = 0;
   for (const note of notes) {
     const id = ObjectId.isValid(note._id) ? new ObjectId(note._id) : note._id;
-    // Moves updated_date (keeping the report date), so the stamp syncs to the other tills.
-    const { fiscalWritePipeline } = require('../helpers/sale-business-date');
-    const stamped = await db.collection('sales').updateOne(
+    const result = await db.collection('sales').updateOne(
       {
         _id: id,
         $or: [
@@ -102,13 +135,23 @@ async function adoptUnresolved(db, tag) {
       },
       [...fiscalWritePipeline({ origin_installation: tag }), { $unset: 'origin_unresolved' }]
     );
-    if (stamped.modifiedCount) {
+    if (result.modifiedCount) {
+      stamped += 1;
       const { enqueue } = require('../sync/outbox');
       await enqueue({ collection: 'sales', documentId: id, reason: 'origin' }, db);
+      await db.collection(UNRESOLVED).deleteOne({ _id: note._id });
+      continue;
     }
-    await db.collection(UNRESOLVED).deleteOne({ _id: note._id });
+    const sale = await db
+      .collection('sales')
+      .findOne({ _id: id }, { projection: { origin_installation: 1 } });
+    const age = Date.now() - new Date(note.created_at || 0).getTime();
+    // Stamped already (by this or a claiming till), or never written: the note is done.
+    if ((sale && sale.origin_installation) || (!sale && age > NOTE_GRACE_MS)) {
+      await db.collection(UNRESOLVED).deleteOne({ _id: note._id });
+    }
   }
-  return notes.length;
+  return stamped;
 }
 
 module.exports = { installationTag, noteUnresolved, adoptUnresolved, UNRESOLVED };

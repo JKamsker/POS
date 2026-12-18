@@ -134,6 +134,7 @@ async function activeRegistration(db, scope, saleId) {
  * now. A closing row that was cancelled (a dropped abort) gives it back.
  */
 async function openStart(db, scope, saleId) {
+  await releaseCancelledReservations(db, scope, saleId);
   const starts = await collection(db)
     .find(
       {
@@ -159,7 +160,35 @@ async function openStart(db, scope, saleId) {
   return null;
 }
 
-/* The start now belongs to its closing row (written before this). */
+/*
+ * A start reserved by a row that was cancelled since (a held abort dropped by
+ * a stop halfway through dropVoid) is free again. A reservation by a waiting
+ * or accepted closing row stays.
+ */
+async function releaseCancelledReservations(db, scope, saleId) {
+  const reserved = await collection(db)
+    .find({
+      ...scopeFilter(scope),
+      sale_id: String(saleId),
+      kind: 'start',
+      used_by: { $exists: true },
+      state: { $in: [STATE.PENDING, STATE.REGISTERED] },
+    })
+    .toArray();
+  for (const start of reserved) {
+    const closing = await collection(db).findOne(
+      { _id: start.used_by },
+      { projection: { state: 1 } }
+    );
+    if (!closing || closing.state === STATE.CANCELLED) {
+      await collection(db).updateOne(
+        { _id: start._id, used_by: start.used_by },
+        { $unset: { used_by: '' } }
+      );
+    }
+  }
+}
+
 async function reserveStart(db, start, closingId) {
   await collection(db).updateOne(
     { _id: start._id, used_by: { $exists: false } },
@@ -522,14 +551,22 @@ async function queueAbort(db, scope, saleId, settings, actor, hold = false) {
  */
 /* Who made this return: its return_refund_transactions entry, else the sale's last editor. */
 function returnActor(sale, entry) {
-  const ids = [entry.returnId, entry.returnObjId].filter(Boolean).map(String);
-  const done = (
+  const history = (
     Array.isArray(sale.return_refund_transactions) ? sale.return_refund_transactions : []
-  ).find(
-    (row) =>
-      (row && ids.includes(String(row.return_id || ''))) ||
-      ids.includes(String(row?.return_obj_id || ''))
-  );
+  ).filter(Boolean);
+  const objectId = entry.returnObjId ? String(entry.returnObjId.$oid || entry.returnObjId) : '';
+  let done = objectId
+    ? history.find((row) => row.return_obj_id && String(row.return_obj_id) === objectId)
+    : null;
+  if (!done && entry.returnId) {
+    /* Records without an object id (older ones) by the display id; two
+       refunds can share it, so an ambiguous match names nobody. */
+    const byNumber = history.filter(
+      (row) =>
+        (!objectId || !row.return_obj_id) && String(row.return_id || '') === String(entry.returnId)
+    );
+    done = byNumber.length === 1 ? byNumber[0] : null;
+  }
   if (done && (done.created_by || done.created_by_name)) {
     const id = done.created_by ? String(done.created_by) : '';
     const name =
@@ -537,6 +574,17 @@ function returnActor(sale, entry) {
     return { id, name };
   }
   return null;
+}
+
+/* Is this return (items_return[].returnArray) in the journal already? */
+async function hasReturn(db, scope, entry) {
+  const returnId = String(entry.returnObjId || entry.returnId || '');
+  return Boolean(
+    await collection(db).findOne(
+      { ...scopeFilter(scope), kind: 'return', return_id: returnId },
+      { projection: { _id: 1 } }
+    )
+  );
 }
 
 async function queueReturn(db, scope, sale, entry, settings) {
@@ -621,7 +669,7 @@ async function queueReprint(
   db,
   scope,
   saleId,
-  { actor, reason = 'Reprint', settings = {}, requestId = '' } = {}
+  { actor, reason = 'Reprint', settings = {}, requestId = '', printedId = '' } = {}
 ) {
   const sale = String(saleId);
   const request = String(requestId || '');
@@ -645,7 +693,21 @@ async function queueReprint(
       return { first: sameFirst };
     }
   }
-  const current = await activeRegistration(db, scope, sale);
+  /* The registration whose receipt was printed, as the till names it; a print
+     of an older receipt (or an answer that arrives after a correction) must
+     not count as the first print of the newer one. Without a name (the till
+     printed before it had one), the standing registration. */
+  let current = null;
+  if (printedId) {
+    current = await collection(db).findOne({
+      ...scopeFilter(scope),
+      _id: String(printedId),
+      kind: 'sale',
+      sale_id: sale,
+      state: { $in: [STATE.PENDING, STATE.REGISTERED] },
+    });
+  }
+  current = current || (await activeRegistration(db, scope, sale));
   if (!current) {
     return null;
   }
@@ -665,6 +727,8 @@ async function queueReprint(
       ...scopeFilter(scope),
       kind: 'reprint',
       sale_id: sale,
+      // A duplicate of the same receipt only, not one of an earlier registration.
+      depends_on: current._id,
       created_at: { $gte: new Date(Date.now() - REPRINT_DEDUPE_MS) },
     },
     { sort: { order: -1 } }
@@ -700,9 +764,11 @@ async function queueReprint(
 async function queueEvent(
   db,
   scope,
-  { kind = 'event', label, body, settings, dependsOn, reference }
+  { kind = 'event', label, body, settings, dependsOn, reference, register }
 ) {
   return insertRow(db, scope, {
+    // The fiscal register it is meant for (address and terminal), where that matters later.
+    ...(register ? { register } : {}),
     kind,
     label: label || '',
     operator: body?.Tra?.ESR?.Opr || '',
@@ -983,7 +1049,12 @@ async function ensureTid(db, row, body, client) {
  *
  * @param {object} client an efr-client
  */
-async function drain(db, scope, client, { now = () => new Date(), limit = 200 } = {}) {
+async function drain(
+  db,
+  scope,
+  client,
+  { now = () => new Date(), limit = 200, mayContinue = () => true } = {}
+) {
   const pending = await collection(db)
     .find({ ...scopeFilter(scope), state: STATE.PENDING })
     .sort({ order: 1 })
@@ -991,6 +1062,11 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
     .toArray();
   const touched = [];
   for (const row of pending) {
+    /* Asked before every row: a shop suspended while an answer was awaited
+       sends nothing more; what is unsent stays pending for its return. */
+    if (!mayContinue()) {
+      break;
+    }
     if (row.held) {
       const verdict = await holdVerdict(db, row);
       if (verdict === 'wait') {
@@ -1110,6 +1186,8 @@ async function recent(db, scope, { limit = 50 } = {}) {
 }
 
 module.exports = {
+  returnActor,
+  hasReturn,
   COLLECTION,
   STATE,
   ensureIndexes,

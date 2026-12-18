@@ -1347,6 +1347,31 @@ describe('EFR events', () => {
     record.mockRestore();
   });
 
+  test('an entry registered by another fiscal register is not deleted here', async () => {
+    const check = jest.spyOn(efr, 'canReverseCash').mockResolvedValue({ ok: false });
+    ctrl.registerModel.getCollection = jest.fn().mockResolvedValue({
+      findOne: jest.fn().mockResolvedValue({
+        cashInOutDetail: [{ entry_id: 'e-1', cashin_amount: 10, efr_in: 'j-elsewhere' }],
+      }),
+    });
+    ctrl.service.deleteCashInOut = jest.fn();
+    const res = mockRes();
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, entry_id: 'e-1' } }),
+      res
+    );
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(ctrl.service.deleteCashInOut).not.toHaveBeenCalled();
+    expect(check).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        reverses: 'j-elsewhere',
+        reversesReference: `${VALID_REG_ID}:e-1:in`,
+      })
+    );
+    check.mockRestore();
+  });
+
   test('an entry without a noted journal id is reversed by its reference', async () => {
     const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
     ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({

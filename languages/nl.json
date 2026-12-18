@@ -5772,5 +5772,9 @@
   "lang_efr_claim_unstamped": "Verkopen zonder kassacode op deze kassa registreren",
   "lang_efr_claim_unstamped_hint": "Oudere verkopen hebben geen kassacode. Met meerdere kassa's en fiscale registers in één filiaal: op precies één kassa aanzetten.",
   "lang_efr_not_loaded": "De instellingen van dit filiaal worden nog geladen. Probeer het zo opnieuw.",
-  "lang_efr_reprint_failed": "De herdruk kon niet bij het fiscale register worden geregistreerd. Hij wordt automatisch opnieuw verzonden."
+  "lang_efr_reprint_failed": "De herdruk kon niet bij het fiscale register worden geregistreerd. Hij wordt automatisch opnieuw verzonden.",
+  "lang_efr_print_confirm_title": "Is de bon afgedrukt?",
+  "lang_efr_print_confirm": "Het fiscale register legt elke afgedrukte bon vast. Bevestig alleen als hij uit de printer kwam.",
+  "lang_efr_print_confirm_yes": "Ja, afgedrukt",
+  "lang_efr_print_confirm_no": "Nee"
 }

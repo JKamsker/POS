@@ -6075,13 +6075,22 @@ class SalesController extends BaseController {
 
       const data = req.body;
       const SaleModel = this.model || Sale;
-      // A sale not yet in the fiscal journal goes in as it is before the return.
-      await require('../services/efr-fiscalization').quietly('queue before refund', () =>
-        require('../services/efr-fiscalization').beforeSaleReturned(
+      /* A sale not yet in the fiscal journal is kept as it is before the
+         return. Without that copy the return could not reference the receipt
+         the customer holds, so a failed capture stops the refund. */
+      try {
+        await require('../services/efr-fiscalization').beforeSaleReturned(
           data.sales_id || data.id || data.sale_id || data.sales_document_id,
           { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
-        )
-      );
+        );
+      } catch (error) {
+        console.error('[efr] sale could not be kept before its refund:', error.message);
+        return this.error(
+          res,
+          'The sale could not be prepared for the fiscal register. Try the refund again.',
+          503
+        );
+      }
       const result = await salesService.returnSalesOrder(data, {
         SaleModel,
         deviceId: getRequestDeviceId(req),

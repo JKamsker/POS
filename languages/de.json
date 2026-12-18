@@ -5720,5 +5720,9 @@
   "lang_efr_claim_unstamped": "Belege ohne Kassenkennung an dieser Kasse registrieren",
   "lang_efr_claim_unstamped_hint": "Ältere Verkäufe tragen keine Kassenkennung. Bei mehreren Kassen mit eigenem Fiskalregister in einer Filiale nur an genau einer Kasse einschalten.",
   "lang_efr_not_loaded": "Die Einstellungen dieser Filiale werden noch geladen. Bitte gleich noch einmal versuchen.",
-  "lang_efr_reprint_failed": "Der Nachdruck konnte nicht beim Fiskalregister registriert werden. Er wird automatisch erneut gesendet."
+  "lang_efr_reprint_failed": "Der Nachdruck konnte nicht beim Fiskalregister registriert werden. Er wird automatisch erneut gesendet.",
+  "lang_efr_print_confirm_title": "Wurde der Beleg gedruckt?",
+  "lang_efr_print_confirm": "Die Fiskalkasse erfasst jeden gedruckten Beleg. Bestätigen Sie nur, wenn er aus dem Drucker kam.",
+  "lang_efr_print_confirm_yes": "Ja, gedruckt",
+  "lang_efr_print_confirm_no": "Nein"
 }

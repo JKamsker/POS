@@ -227,12 +227,42 @@ PosnicPro.efrSettings.afterPrint = function (saleId, data) {
     if (!efr || typeof efr !== 'object' || efr.status === 'rejected') return;
     var request = {
         saleId: String(saleId),
+        // The registration whose receipt this was: the server counts the print against it.
+        journalId: efr.journal_id ? String(efr.journal_id) : '',
         requestId: PosnicPro.efrSettings._requestId(),
         branch: String(PosnicPro.local.get('branch_id_set') || ''),
         at: Date.now()
     };
     PosnicPro.efrSettings._pending(function (list) { list.push(request); });
     PosnicPro.efrSettings._sendReprint(request, true);
+};
+
+/*
+ * What a print call answered: { success, printed, dialog }. A print counts
+ * once a printer took it (also when only some of several did). A browser
+ * print dialog does not say whether the person printed or cancelled, so
+ * where prints are registered (FR, SE: efr.registers_prints) the cashier is
+ * asked first; a cancelled print is no receipt and no duplicate.
+ */
+PosnicPro.efrSettings.afterPrintResult = function (saleId, data, result) {
+    if (!result || !(result.success === true || result.printed > 0)) return;
+    var efr = data && data.efr;
+    if (!result.dialog || !efr || efr.registers_prints !== true) {
+        PosnicPro.efrSettings.afterPrint(saleId, data);
+        return;
+    }
+    var t = PosnicPro.efrSettings._t;
+    /* SweetAlert2 6: Confirm resolves, Cancel / Esc / a click outside rejects. */
+    swal({
+        title: t('lang_efr_print_confirm_title', 'Was the receipt printed?'),
+        text: t('lang_efr_print_confirm', 'The fiscal register records every printed receipt. Confirm only if it came out of the printer.'),
+        type: 'question',
+        showCancelButton: true,
+        confirmButtonText: t('lang_efr_print_confirm_yes', 'Yes, it printed'),
+        cancelButtonText: t('lang_efr_print_confirm_no', 'No')
+    }).then(function () {
+        PosnicPro.efrSettings.afterPrint(saleId, data);
+    }, function () { /* not printed: nothing to register */ });
 };
 
 PosnicPro.efrSettings._requestId = function () {
@@ -263,7 +293,7 @@ PosnicPro.efrSettings._sendReprint = function (request, tell) {
     };
     PosnicPro.post({
         url: 'efr/reprint/' + encodeURIComponent(request.saleId),
-        data: JSON.stringify({ request_id: request.requestId })
+        data: JSON.stringify({ request_id: request.requestId, journal_id: request.journalId || '' })
     }, function (response) {
         // Accepted: the journal holds it (or there was nothing to register). Anything else is resent.
         if (response && response.type === 'success' && response.accepted === true) { forget(); return; }

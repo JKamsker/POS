@@ -229,6 +229,10 @@ router.post('/reprint/:saleId', async (req, res) => {
         requestId: /^[A-Za-z0-9-]{8,80}$/.test(String(req.body?.request_id || ''))
           ? String(req.body.request_id)
           : '',
+        // The registration whose receipt was printed (its journal id), when the till knew it.
+        printedId: /^[A-Za-z0-9_-]{6,80}$/.test(String(req.body?.journal_id || ''))
+          ? String(req.body.journal_id)
+          : '',
         budgetMs: ROUTE_BUDGET_MS,
       }
     );
