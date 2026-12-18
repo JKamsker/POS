@@ -190,12 +190,17 @@ PosnicPro.efrSettings = {
             });
         };
         if (type !== 'z') { send(); return; }
+        /* SweetAlert2 6 (the one this app loads): type and showCancelButton.
+           Confirm resolves, Cancel / Esc / a click outside rejects - so a
+           cashier can always back out of closing the fiscal day. */
         swal({
             title: t('lang_efr_z_report', 'Z report (close the day)'),
             text: t('lang_efr_z_confirm', 'This closes the fiscal day on the EFR. Continue?'),
-            icon: 'warning',
-            buttons: true
-        }).then(function (yes) { if (yes) send(); });
+            type: 'warning',
+            showCancelButton: true,
+            confirmButtonText: t('lang_efr_z_confirm_button', 'Close the day'),
+            cancelButtonText: t('lang_efr_cancel', 'Cancel')
+        }).then(function () { send(); }, function () { /* kept the day open */ });
     }
 };
 

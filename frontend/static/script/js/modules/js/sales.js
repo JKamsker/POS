@@ -1116,6 +1116,7 @@ PosnicPro.sales = {
                 : '')
             + (real(d.payment_description) ? '<div class="q-muted">' + esc(d.payment_description) + '</div>' : '')
             + '</div>';
+        footer += PosnicPro.sales.fiscalSheetBlock(d, esc);
         if (real(d.sales_description)) {
             footer += '<div class="q-block"><div class="q-label"><lang class="lang_notes_title">Notes</lang></div><div class="q-muted">' + esc(d.sales_description) + '</div></div>';
         }
@@ -1124,6 +1125,41 @@ PosnicPro.sales = {
             + '<div class="q-head">' + seller + title + '</div>'
             + billto + items + footer
             + '</div>';
+    },
+    /* The fiscal register's part of the sale (efsta EFR, see
+       docs/EFR_FISCALIZATION.md): status, fiscal number, the EFR's tags and
+       message, the signature QR, and each registered return. A sale that was
+       never sent to an EFR carries no `efr` and shows nothing here. */
+    fiscalSheetBlock: function (d, esc) {
+        var efr = d && d.efr;
+        if (!efr || typeof efr !== 'object') return '';
+        var t = function (key, fallback) { return PosnicPro.i18n.t(key, fallback); };
+        var statusText = function (r) {
+            if (r.status === 'registered') return t('lang_efr_registered', 'Registered');
+            if (r.status === 'rejected') return t('lang_efr_rejected_title', 'Not fiscally registered');
+            return t('lang_efr_pending_title', 'Fiscal registration pending');
+        };
+        var line = function (label, value) {
+            return value ? '<div class="q-muted" style="overflow-wrap:anywhere">' + esc(label) + ': ' + esc(value) + '</div>' : '';
+        };
+        var html = '<div class="q-block q-fiscal"><div class="q-label">' + esc(t('lang_efr_fiscal_registration', 'Fiscal registration')) + '</div>'
+            + '<div style="font-weight:600' + (efr.status === 'registered' ? '' : ';color: var(--theme-danger-color, #c0392b)') + '">' + esc(statusText(efr)) + '</div>'
+            + line(t('lang_efr_fn', 'Fiscal no.'), efr.fn);
+        (Array.isArray(efr.tags) ? efr.tags : []).forEach(function (tag) {
+            html += line(tag.label || tag.name || '', tag.value);
+        });
+        if (efr.message) html += line(t('lang_efr_message_title', 'Message from the fiscal register'), efr.message);
+        if (efr.fiscal_printer === true) {
+            html += '<div class="q-muted">' + esc(t('lang_efr_rule_printer', 'the EFR prints the fiscal receipt on the fiscal printer')) + '</div>';
+        }
+        if (/^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(efr.qr || '')) {
+            html += '<img class="q-fiscal-qr" src="' + esc(efr.qr) + '" alt="' + esc(t('lang_efr_fn', 'Fiscal no.')) + '" style="display:block;width:96px;height:96px;margin-top:6px;image-rendering:pixelated">';
+        }
+        var returns = d.efr_returns && typeof d.efr_returns === 'object' ? Object.keys(d.efr_returns).map(function (k) { return d.efr_returns[k]; }) : [];
+        returns.filter(function (r) { return r && typeof r === 'object'; }).forEach(function (r) {
+            html += '<div class="q-muted" style="overflow-wrap:anywhere">' + esc(t('lang_efr_return', 'Return')) + ': ' + esc(statusText(r)) + (r.fn ? ' &middot; ' + esc(r.fn) : '') + '</div>';
+        });
+        return html + '</div>';
     },
     /* Email the bill's PDF - the address defaults to the customer's own. */
     emailSale: function (id, defaultEmail) {
@@ -14130,29 +14166,58 @@ $(document).on('focusin click', '#sales_new input[name="addSalesLineItemQty"], #
  * EFR documentation requires it to be displayed, also on a registered sale.
  */
 PosnicPro.sales.warnFiscalRegistration = function (efr) {
+    /* The line on the "Successfully Completed" panel is rewritten for every
+       sale, so it never shows the previous sale's answer. */
+    var $done = $('#sales_new .lang_successfully_completed, .lang_successfully_completed').first().closest('.alert');
+    $done.siblings('.efr-sale-note').remove();
     if (!efr || typeof efr !== 'object') return;
     var t = function (key, fallback) {
         return PosnicPro.i18n && PosnicPro.i18n.t ? PosnicPro.i18n.t(key, fallback) : fallback;
     };
+    var note = function (kind, text) {
+        if (!$done.length) return;
+        $('<div class="alert text-center efr-sale-note" role="status"></div>')
+            .addClass(kind === 'warning' ? 'alert-warning' : 'alert-info')
+            .text(text)
+            .insertAfter($done);
+    };
+    var seenKey = 'posnic_efr_seen_message';
     if (efr.status === 'registered') {
         if (!efr.message) return;
+        /* The EFR documentation requires its UserMessage to be shown. The
+           same message on every sale (for example AT "Startbeleg kann nicht
+           signiert werden" while the signature device is missing) is a
+           dialog the first time in this browser session and whenever it
+           changes; on the sales after that it stays visible as a line on
+           the completed panel, without a dialog to dismiss each time. */
+        var message = String(efr.message);
+        note('info', t('lang_efr_message_title', 'Message from the fiscal register') + ': ' + message);
+        var seen = null;
+        try { seen = window.sessionStorage.getItem(seenKey); } catch (e) { /* storage blocked */ }
+        if (seen === message) return;
+        try { window.sessionStorage.setItem(seenKey, message); } catch (e) { /* storage blocked */ }
         swal({
             title: t('lang_efr_message_title', 'Message from the fiscal register'),
-            text: String(efr.message),
-            icon: 'info',
-            button: 'Ok',
-        });
+            text: message,
+            type: 'info',
+            confirmButtonText: 'Ok',
+        }).then(function () {}, function () {});
         return;
     }
     var rejected = efr.status === 'rejected';
+    var title = rejected ? t('lang_efr_rejected_title', 'Not fiscally registered') : t('lang_efr_pending_title', 'Fiscal registration pending');
     var text = rejected
         ? t('lang_efr_rejected', 'The fiscal register refused this sale. Check Settings > Fiscalization.')
         : t('lang_efr_pending', 'The fiscal register could not be reached. The sale is saved and will be sent again automatically.');
     if (efr.message) text += '\n\n' + efr.message;
+    note('warning', title);
+    /* A problem with the registration is always a dialog, and the next
+       registered-sale message is a dialog again after it. */
+    try { window.sessionStorage.removeItem(seenKey); } catch (e) { /* storage blocked */ }
     swal({
-        title: rejected ? t('lang_efr_rejected_title', 'Not fiscally registered') : t('lang_efr_pending_title', 'Fiscal registration pending'),
+        title: title,
         text: text,
-        icon: 'warning',
-        button: 'Ok',
-    });
+        type: 'warning',
+        confirmButtonText: 'Ok',
+    }).then(function () {}, function () {});
 };
