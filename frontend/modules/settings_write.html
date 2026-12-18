@@ -4428,6 +4428,12 @@
                                                     <input type="text" class="form-control border-control" id="efr_non_taxable_group" name="non_taxable_group" maxlength="10" placeholder="E">
                                                 </div>
                                             </div>
+                                            <div class="custom-control custom-switch mb-3">
+                                                <input type="checkbox" class="custom-control-input" id="efr_claim_unstamped" name="claim_unstamped" checked
+                                                    data-search-aliases="till stamp|unstamped sales|several tills fiscal register">
+                                                <label class="custom-control-label" for="efr_claim_unstamped"><lang class="lang_efr_claim_unstamped">Register sales without a till stamp on this till</lang></label>
+                                                <small class="form-text text-muted"><lang class="lang_efr_claim_unstamped_hint">Older sales carry no till stamp. With several tills and fiscal registers in one branch, keep this on for exactly one till.</lang></small>
+                                            </div>
                                             <button type="submit" class="btn btn-primary"><lang class="lang_efr_save">Save</lang></button>
                                         </div>
                                     </form>

@@ -2140,13 +2140,59 @@ describe('restoreBackup', () => {
       toArray: jest
         .fn()
         .mockResolvedValue([
-          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', branch_id: BRANCH_ID },
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'customers', branch_id: BRANCH_ID },
         ]),
     });
     col.findOne.mockResolvedValue(null);
     const r = await m.restoreBackup([BRANCH_ID]);
     expect(r.status).toBe(true);
     expect(r.message).toBe('Document Restored successfully');
+    expect(col.deleteMany).toHaveBeenCalled();
+  });
+
+  test('a restored sale keeps its backup as a deletion marker for the fiscal register', async () => {
+    const tag = jest
+      .spyOn(require('../../../src/utils/installation-tag'), 'installationTag')
+      .mockResolvedValue('AB12');
+    const getDb = jest.spyOn(BaseModel, 'getDb').mockResolvedValue({});
+    col.find.mockReturnValue({
+      toArray: jest
+        .fn()
+        .mockResolvedValue([
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', branch_id: BRANCH_ID },
+        ]),
+    });
+    col.findOne.mockResolvedValue(null);
+    const r = await m.restoreBackup([BRANCH_ID]);
+    expect(r.status).toBe(true);
+    expect(col.insertOne).toHaveBeenCalledWith(
+      expect.objectContaining({ origin_installation: 'AB12' })
+    );
+    expect(col.deleteMany).not.toHaveBeenCalled();
+    expect(col.updateMany).toHaveBeenCalled();
+    tag.mockRestore();
+    getDb.mockRestore();
+  });
+
+  test('a sale is not restored while this till cannot read its own code; the backup stays', async () => {
+    const tag = jest
+      .spyOn(require('../../../src/utils/installation-tag'), 'installationTag')
+      .mockResolvedValue('');
+    const getDb = jest.spyOn(BaseModel, 'getDb').mockResolvedValue({});
+    col.find.mockReturnValue({
+      toArray: jest
+        .fn()
+        .mockResolvedValue([
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', branch_id: BRANCH_ID },
+        ]),
+    });
+    col.findOne.mockResolvedValue(null);
+    const r = await m.restoreBackup([BRANCH_ID]);
+    expect(r.status).toBe(false);
+    expect(col.insertOne).not.toHaveBeenCalled();
+    expect(col.deleteMany).not.toHaveBeenCalled();
+    tag.mockRestore();
+    getDb.mockRestore();
   });
 
   test('replaces existing doc when already present in target', async () => {

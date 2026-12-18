@@ -454,12 +454,28 @@ describe('RegisterRepository', () => {
   });
 
   describe('deleteCashInOut', () => {
-    test('unsets and pulls entry', async () => {
+    test('unsets the entry, pulls the gap and returns the entry it removed', async () => {
+      col.findOneAndUpdate = jest
+        .fn()
+        .mockResolvedValue({ cashInOutDetail: [{ cashin_amount: 50, efr_in: 'j-1' }] });
       modelMock.getCollection = jest.fn().mockResolvedValue(col);
       const r = await repo.deleteCashInOut({ register_id: FAKE_ID, index: 0 });
       expect(r.status).toBe(true);
       expect(r.message).toBe(SUCCESS_MESSAGES.REGISTER_CASH_ENTRY_DELETED);
-      expect(col.updateOne).toHaveBeenCalledTimes(2);
+      expect(r.removed).toEqual({ cashin_amount: 50, efr_in: 'j-1' });
+      expect(col.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ 'cashInOutDetail.0': { $exists: true, $ne: null } }),
+        { $unset: { 'cashInOutDetail.0': 1 } },
+        expect.objectContaining({ returnDocument: 'before' })
+      );
+      expect(col.updateOne).toHaveBeenCalledTimes(1);
+    });
+    test('an entry another request already removed is not removed again', async () => {
+      col.findOneAndUpdate = jest.fn().mockResolvedValue(null);
+      modelMock.getCollection = jest.fn().mockResolvedValue(col);
+      const r = await repo.deleteCashInOut({ register_id: FAKE_ID, index: 0 });
+      expect(r.status).toBe(false);
+      expect(col.updateOne).not.toHaveBeenCalled();
     });
     test('returns error on exception', async () => {
       modelMock.getCollection = jest.fn().mockRejectedValue(new Error('fail'));

@@ -1005,12 +1005,17 @@ PosnicPro.sales.view = {
             if (response.type === 'success') {
                 var data = response.data;
                 PosnicPro.record_id = id;
-                // A receipt printed again is a registered duplicate in FR and SE (efsta EFR).
-                if (name === 'sale' && !isKotHistoryPrint && PosnicPro.efrSettings) { PosnicPro.efrSettings.afterPrint(id, data); }
+                /* A receipt printed again is a registered duplicate in FR and SE
+                   (efsta EFR) - but only a print that was accepted: one skipped
+                   because another is running, or one that failed, is none. */
+                var efrHook = name === 'sale' && !isKotHistoryPrint && PosnicPro.efrSettings;
                 // The designer renders directly from sale data. Legacy templates
                 // and their barcode canvas may not exist on a fresh offline till.
                 if (name === 'sale' && PosnicPro.receiptDesigner && !/Return/.test(data.sale_process || '')) {
-                    PosnicPro.receiptDesigner.printSale(data, PosnicPro.sales.view._layoutOverride, !!isKotHistoryPrint);
+                    Promise.resolve(PosnicPro.receiptDesigner.printSale(data, PosnicPro.sales.view._layoutOverride, !!isKotHistoryPrint))
+                        .then(function (printed) {
+                            if (efrHook && printed && printed.success === true) { PosnicPro.efrSettings.afterPrint(id, data); }
+                        }, function () { /* failed: nothing printed, nothing to register */ });
                     PosnicPro._printTypeOverride = null;
                     PosnicPro.sales.view._layoutOverride = null;
                     return;
@@ -1023,6 +1028,7 @@ PosnicPro.sales.view = {
                 var img = data.receipt_barcode === true ? canvas.toDataURL("image/png") : '';
 
                 PosnicPro.printView(PosnicPro.sales.view._isA4() ? contentone : contents, img);
+                if (efrHook) { PosnicPro.efrSettings.afterPrint(id, data); }
                 // one print only - the next follows the shop setting again
                 PosnicPro._printTypeOverride = null;
                 PosnicPro.sales.view._layoutOverride = null;

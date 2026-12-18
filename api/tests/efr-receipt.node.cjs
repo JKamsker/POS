@@ -273,6 +273,7 @@ const {
   buildStartTransaction,
   buildNullReceipt,
 } = require('../src/services/efr-receipt');
+const receipt = require('../src/services/efr-receipt');
 const { COUNTRIES, countryProfile } = require('../src/services/efr-countries');
 
 const countrySettings = (country, extra = {}) => ({
@@ -554,4 +555,56 @@ test('FR sends DO, a DE void carries D0, CZ has no asciiTerminal flag', () => {
   ).Tra.ESR;
   assert.equal(voided.D0, '2026-12-11T08:00:00');
   assert.equal(countryProfile('CZ').asciiTerminal, undefined);
+});
+
+test('an operator id entry wins over a name entry; a name entry is used only without one', () => {
+  const settings = {
+    country: 'HR',
+    tl: '1',
+    tt: '1',
+    operatorTins: { Anna: '111', u1: '222' },
+  };
+  const byId = receipt.buildNullReceipt({ id: 'u1', name: 'Anna' }, settings).Tra.ESR;
+  assert.equal(byId.OprTIN, '222');
+  const byName = receipt.buildNullReceipt({ id: 'u9', name: 'Anna' }, settings).Tra.ESR;
+  assert.equal(byName.OprTIN, '111');
+});
+
+test('a sale names one operator: id and name of the same person', () => {
+  // Bob corrected Anna's paid bill: the seller stays in user_*, the corrector in updated_by*.
+  const sale = {
+    user_id: 'anna-id',
+    user_name: 'Anna',
+    updated_by_id: 'bob-id',
+    updated_by: 'Bob',
+  };
+  assert.deepEqual(receipt.saleActor(sale), { id: 'bob-id', name: 'Bob' });
+  assert.deepEqual(receipt.saleActor({ user_id: 'anna-id', user_name: 'Anna' }), {
+    id: 'anna-id',
+    name: 'Anna',
+  });
+  // An id without a name of its own never borrows the seller's name.
+  assert.deepEqual(receipt.saleActor({ updated_by_id: 'bob-id', user_name: 'Anna' }), {
+    id: 'bob-id',
+    name: '',
+  });
+});
+
+test('a correction is issued by the acting operator', () => {
+  const sale = {
+    _id: 's1',
+    user_id: 'anna-id',
+    user_name: 'Anna',
+    payment_status: 'Paid',
+    payment_mode: 'Cash',
+    items: [{ name: 'Tea', item_quantity: 1, item_price: 3.5, tax: 10, total: 3.5 }],
+    sales_total: 3.5,
+  };
+  const { body } = receipt.buildSaleTransaction(
+    sale,
+    { tl: '1', tt: '1' },
+    { actor: { id: 'bob-id', name: 'Bob' } }
+  );
+  assert.equal(body.Tra.ESR.Opr, 'bob-id');
+  assert.equal(body.Tra.ESR.OprN, 'Bob');
 });

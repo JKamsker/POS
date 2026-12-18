@@ -5763,5 +5763,9 @@
   "lang_rd_fiscal_pending": "Fiscale registratie in behandeling",
   "lang_rd_fiscal_qr_code": "Fiscale QR-code",
   "lang_rd_not_fiscal_receipt": "Geen fiscale bon - de fiscale bon is afgedrukt door de fiscale printer",
-  "lang_rd_not_fiscally_registered": "Niet fiscaal geregistreerd"
+  "lang_rd_not_fiscally_registered": "Niet fiscaal geregistreerd",
+  "lang_efr_claim_unstamped": "Verkopen zonder kassacode op deze kassa registreren",
+  "lang_efr_claim_unstamped_hint": "Oudere verkopen hebben geen kassacode. Met meerdere kassa's en fiscale registers in één filiaal: op precies één kassa aanzetten.",
+  "lang_efr_not_loaded": "De instellingen van dit filiaal worden nog geladen. Probeer het zo opnieuw.",
+  "lang_efr_reprint_failed": "De herdruk kon niet bij het fiscale register worden geregistreerd. Hij wordt automatisch opnieuw verzonden."
 }

@@ -103,16 +103,43 @@ async function activeRegistration(db, scope, saleId) {
   );
 }
 
+/*
+ * DE: the start of an order no closing row has taken yet. The closing row is
+ * written first and the start marked `used_by` after, so a stop in between
+ * leaves a start whose closing row exists: that start is taken, and marked
+ * now. A closing row that was cancelled (a dropped abort) gives it back.
+ */
 async function openStart(db, scope, saleId) {
-  return collection(db).findOne(
-    {
-      ...scopeFilter(scope),
-      sale_id: String(saleId),
-      kind: 'start',
-      used_by: { $exists: false },
-      state: { $in: [STATE.PENDING, STATE.REGISTERED] },
-    },
-    { sort: { order: -1 } }
+  const starts = await collection(db)
+    .find(
+      {
+        ...scopeFilter(scope),
+        sale_id: String(saleId),
+        kind: 'start',
+        used_by: { $exists: false },
+        state: { $in: [STATE.PENDING, STATE.REGISTERED] },
+      },
+      { sort: { order: -1 } }
+    )
+    .toArray();
+  for (const start of starts) {
+    const closing = await collection(db).findOne(
+      { ...scopeFilter(scope), start_id: start._id, state: { $ne: STATE.CANCELLED } },
+      { projection: { _id: 1 } }
+    );
+    if (!closing) {
+      return start;
+    }
+    await reserveStart(db, start, closing._id);
+  }
+  return null;
+}
+
+/* The start now belongs to its closing row (written before this). */
+async function reserveStart(db, start, closingId) {
+  await collection(db).updateOne(
+    { _id: start._id, used_by: { $exists: false } },
+    { $set: { used_by: closingId } }
   );
 }
 
@@ -195,21 +222,13 @@ async function queueSale(db, scope, sale, settings, { now = new Date(), actor = 
   const saleId = String(sale._id);
   let built;
   try {
-    built = receipt.buildSaleTransaction(sale, settings, { now });
+    built = receipt.buildSaleTransaction(sale, settings, { now, actor });
   } catch (error) {
     // Permanent: this sale cannot be turned into a receipt. Database errors below are not.
     error.efrConversion = true;
     throw error;
   }
   const { body, digest } = built;
-  const current = await activeRegistration(db, scope, saleId);
-  if (current && current.digest === digest) {
-    return current;
-  }
-  if (current && isSettlement(current.body, body)) {
-    // An open balance paid later is not a corrected receipt: registered as it was.
-    return current;
-  }
   const row = {
     kind: 'sale',
     sale_id: saleId,
@@ -218,6 +237,19 @@ async function queueSale(db, scope, sale, settings, { now = new Date(), actor = 
     body,
     needs_start: needsStart(settings, 'sale'),
   };
+  // A correction that stopped between its void and its replacement is finished first.
+  const unfinished = await unfinishedCorrection(db, scope, saleId);
+  if (unfinished) {
+    return finishCorrection(db, scope, unfinished, row);
+  }
+  const current = await activeRegistration(db, scope, saleId);
+  if (current && current.digest === digest) {
+    return current;
+  }
+  if (current && isSettlement(current.body, body)) {
+    // An open balance paid later is not a corrected receipt: registered as it was.
+    return current;
+  }
   if (!current) {
     return insertSaleRow(db, scope, row);
   }
@@ -245,27 +277,90 @@ async function queueSale(db, scope, sale, settings, { now = new Date(), actor = 
   return inserted;
 }
 
-async function insertSaleRow(db, scope, row) {
-  if (row.needs_start) {
-    const start = await openStart(db, scope, row.sale_id);
-    if (start) {
-      row.start_id = start._id;
-      await collection(db).updateOne({ _id: start._id }, { $set: { used_by: 'sale' } });
+/*
+ * A correction's void whose replacement row was never written (the process
+ * stopped in between). Its original is already marked voided, so without this
+ * the next save would register the sale a second time next to it.
+ */
+async function unfinishedCorrection(db, scope, saleId) {
+  const held = await collection(db)
+    .find({
+      ...scopeFilter(scope),
+      sale_id: String(saleId),
+      kind: 'void',
+      state: STATE.PENDING,
+      'held.reason': 'correction',
+    })
+    .sort({ order: -1 })
+    .toArray();
+  for (const row of held) {
+    if (
+      !(await collection(db).findOne({ _id: row.held.replacement_id }, { projection: { _id: 1 } }))
+    ) {
+      return row;
     }
   }
-  return insertRow(db, scope, row);
+  return null;
 }
 
-/* A void that will not be sent: the registration it was meant to cancel stands again. */
+/* Write the replacement the held void was waiting for, or drop the void when the content went back. */
+async function finishCorrection(db, scope, voided, row) {
+  const original = await collection(db).findOne({ _id: voided.depends_on });
+  if (original && original.digest === row.digest) {
+    await dropVoid(db, voided);
+    return (await collection(db).findOne({ _id: original._id })) || original;
+  }
+  let inserted;
+  try {
+    inserted = await insertSaleRow(db, scope, {
+      ...row,
+      _id: voided.held.replacement_id,
+      depends_on: voided._id,
+    });
+  } catch (error) {
+    if (error && error.code === 11000) {
+      inserted = await collection(db).findOne({ _id: voided.held.replacement_id });
+    } else {
+      throw error;
+    }
+  }
+  await collection(db).updateOne({ _id: voided._id }, { $unset: { held: '', held_at: '' } });
+  return inserted;
+}
+
+async function insertSaleRow(db, scope, row) {
+  const start = row.needs_start ? await openStart(db, scope, row.sale_id) : null;
+  if (start) {
+    row.start_id = start._id;
+  }
+  const inserted = await insertRow(db, scope, row);
+  if (start) {
+    await reserveStart(db, start, inserted._id);
+  }
+  return inserted;
+}
+
+/*
+ * A held row that will not be sent. A void: the registration it was meant to
+ * cancel stands again. A DE abort: the order's TSE start is open again.
+ */
 async function dropVoid(db, row) {
   await collection(db).updateOne(
     { _id: row._id, state: STATE.PENDING },
     { $set: { state: STATE.CANCELLED, updated_at: new Date() } }
   );
-  await collection(db).updateOne(
-    { _id: row.depends_on, voided_by: row._id },
-    { $unset: { voided_by: '' } }
-  );
+  if (row.depends_on) {
+    await collection(db).updateOne(
+      { _id: row.depends_on, voided_by: row._id },
+      { $unset: { voided_by: '' } }
+    );
+  }
+  if (row.start_id && row.label === 'abort') {
+    await collection(db).updateOne(
+      { _id: row.start_id, used_by: row._id },
+      { $unset: { used_by: '' } }
+    );
+  }
 }
 
 async function saleExists(db, saleId) {
@@ -314,7 +409,7 @@ async function queueVoid(
   const waiting = await collection(db).findOne({
     ...scopeFilter(scope),
     sale_id: String(saleId),
-    kind: 'void',
+    kind: { $in: ['void', 'event'] },
     state: STATE.PENDING,
     'held.reason': 'deletion',
   });
@@ -324,7 +419,7 @@ async function queueVoid(
   const current = await activeRegistration(db, scope, saleId);
   if (!current) {
     // DE: an order that was started but never paid still has an open TSE transaction.
-    return queueAbort(db, scope, saleId, settings, actor);
+    return queueAbort(db, scope, saleId, settings, actor, hold);
   }
   return queueVoidOf(
     db,
@@ -344,13 +439,13 @@ async function queueVoid(
  * payments), which the TSE records as a finished transaction without
  * turnover. Nothing to do when no start is open.
  */
-async function queueAbort(db, scope, saleId, settings, actor) {
+async function queueAbort(db, scope, saleId, settings, actor, hold = false) {
   const start = await openStart(db, scope, saleId);
   if (!start) {
     return null;
   }
-  await collection(db).updateOne({ _id: start._id }, { $set: { used_by: 'abort' } });
-  return insertRow(db, scope, {
+  // Held like a deletion's void: not sent while the order may still exist.
+  const row = await insertRow(db, scope, {
     kind: 'event',
     label: 'abort',
     sale_id: String(saleId),
@@ -359,7 +454,10 @@ async function queueAbort(db, scope, saleId, settings, actor) {
     body: receipt.buildNullReceipt(actor || {}, settings),
     start_id: start._id,
     needs_start: true,
+    ...(hold ? { held: { reason: 'deletion' }, held_at: new Date() } : {}),
   });
+  await reserveStart(db, start, row._id);
+  return row;
 }
 
 /**
@@ -393,6 +491,9 @@ async function queueReturn(db, scope, sale, entry, settings) {
         user_id: sale.user_id,
         user_name: sale.user_name,
         updated_by_id: sale.updated_by_id,
+        updated_by: sale.updated_by,
+        created_by_id: sale.created_by_id,
+        created_by: sale.created_by,
         payment_mode: sale.payment_mode,
         multi_payment: sale.multi_payment,
         table_number: sale.table_number,
@@ -427,7 +528,23 @@ async function queueAbortOf(db, scope, row, body) {
 }
 
 /** Queue a registered duplicate of a sale's receipt. */
-async function queueReprint(db, scope, saleId, { actor, reason = 'Reprint', settings = {} } = {}) {
+async function queueReprint(
+  db,
+  scope,
+  saleId,
+  { actor, reason = 'Reprint', settings = {}, requestId = '' } = {}
+) {
+  // The till resends a duplicate it got no answer for under the same id: one row.
+  if (requestId) {
+    const sameRequest = await collection(db).findOne({
+      ...scopeFilter(scope),
+      kind: 'reprint',
+      request_id: String(requestId),
+    });
+    if (sameRequest) {
+      return sameRequest;
+    }
+  }
   const current = await activeRegistration(db, scope, saleId);
   if (!current) {
     return null;
@@ -453,18 +570,28 @@ async function queueReprint(db, scope, saleId, { actor, reason = 'Reprint', sett
     depends_on: current._id,
     reason,
     actor: actor || null,
+    ...(requestId ? { request_id: String(requestId) } : {}),
   });
 }
 
-/** Queue a transaction without reference: cash movement, report, login ... */
-async function queueEvent(db, scope, { kind = 'event', label, body, settings }) {
+/**
+ * Queue a transaction without reference: cash movement, report, login ...
+ * `dependsOn`: the journal row this one reverses (a deleted pay-in/out); it
+ * waits for that row and is dropped if that row was refused.
+ */
+async function queueEvent(db, scope, { kind = 'event', label, body, settings, dependsOn }) {
   return insertRow(db, scope, {
     kind,
     label: label || '',
     operator: body?.Tra?.ESR?.Opr || '',
     body,
     needs_start: needsStart(settings || {}, kind),
+    ...(dependsOn ? { depends_on: String(dependsOn) } : {}),
   });
+}
+
+async function findRow(db, scope, id) {
+  return collection(db).findOne({ ...scopeFilter(scope), _id: String(id || '') });
 }
 
 /** The newest login or logout of an operator that was not refused. */
@@ -523,6 +650,19 @@ async function settle(db, row, update) {
   return { ...row, ...set };
 }
 
+/* A row the EFR (or the conversion) refused for good. A refused void leaves its
+   registration standing, so it can be voided again. */
+async function refuse(db, row, update) {
+  const settled = await settle(db, row, { ...update, state: STATE.REJECTED });
+  if (row.kind === 'void' && row.depends_on) {
+    await collection(db).updateOne(
+      { _id: row.depends_on, voided_by: row._id },
+      { $unset: { voided_by: '' } }
+    );
+  }
+  return settled;
+}
+
 function referenceOf(original) {
   const esr = original.body?.Tra?.ESR || {};
   return {
@@ -548,14 +688,33 @@ async function resolveBody(db, row, now) {
       return { stop: true };
     }
     if (voided && voided.state === STATE.REJECTED) {
-      const why = voided.result?.userMessage || 'refused by the EFR';
-      return {
-        reject: {
-          rc: RC.BAD,
-          errorCode: '#VOID_REJECTED',
-          userMessage: `The earlier receipt could not be cancelled: ${why}`,
-        },
-      };
+      return { reject: voidRefused(voided.result?.userMessage) };
+    }
+    if (voided && voided.state === STATE.CANCELLED) {
+      /* The void was cancelled because what it cancels was refused. When that
+         predecessor was itself a correction whose void was refused, the
+         registration before it still stands: this correction cannot go out
+         either. A predecessor refused for its own data never stood, and needs
+         no void. */
+      const predecessor = await collection(db).findOne({ _id: voided.depends_on });
+      if (
+        predecessor &&
+        predecessor.state === STATE.REJECTED &&
+        predecessor.result?.errorCode === '#VOID_REJECTED'
+      ) {
+        return { reject: { ...predecessor.result } };
+      }
+    }
+    return { body: row.body };
+  }
+  if (row.kind === 'cash' && row.depends_on) {
+    // The reversal of a pay-in/out: only once the movement it reverses is on record.
+    const reversed = await collection(db).findOne({ _id: row.depends_on });
+    if (!reversed || reversed.state === STATE.REJECTED || reversed.state === STATE.CANCELLED) {
+      return { cancel: true };
+    }
+    if (reversed.state !== STATE.REGISTERED) {
+      return { stop: true };
     }
     return { body: row.body };
   }
@@ -573,6 +732,37 @@ async function resolveBody(db, row, now) {
     return { stop: true };
   }
   const reference = referenceOf(original);
+  let body;
+  try {
+    body = buildReferencing(row, original, reference, now);
+  } catch (error) {
+    if (!isConversionError(error)) {
+      throw error;
+    }
+    // Permanent (a return without convertible lines ...): refused, and later receipts go on.
+    return {
+      reject: { rc: RC.BAD, errorCode: '#MAPPING', userMessage: error.message || error.code },
+    };
+  }
+  // Stored before sending, so a retry resends the very same transaction.
+  await collection(db).updateOne({ _id: row._id }, { $set: { body } });
+  return { body };
+}
+
+function voidRefused(message) {
+  return {
+    rc: RC.BAD,
+    errorCode: '#VOID_REJECTED',
+    userMessage: `The earlier receipt could not be cancelled: ${message || 'refused by the EFR'}`,
+  };
+}
+
+/* The receipt builders throw coded errors (efr_...) for data that can never convert. */
+function isConversionError(error) {
+  return Boolean(error && typeof error.code === 'string' && /^efr_/.test(error.code));
+}
+
+function buildReferencing(row, original, reference, now) {
   let body;
   if (row.kind === 'void') {
     body = receipt.buildVoidTransaction(original.body, reference, {
@@ -598,9 +788,7 @@ async function resolveBody(db, row, now) {
       settings: row.settings || {},
     });
   }
-  // Stored before sending, so a retry resends the very same transaction.
-  await collection(db).updateOne({ _id: row._id }, { $set: { body } });
-  return { body };
+  return body;
 }
 
 /*
@@ -684,7 +872,7 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
     }
     const resolved = await resolveBody(db, row, now);
     if (resolved.reject) {
-      touched.push(await settle(db, row, { state: STATE.REJECTED, result: resolved.reject }));
+      touched.push(await refuse(db, row, { result: resolved.reject }));
       continue;
     }
     if (resolved.cancel) {
@@ -698,6 +886,11 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
 
     if (row.needs_start) {
       const started = await ensureTid(db, row, body, client);
+      if (started.stop && started.result?.rc === RC.BAD) {
+        // The TSE start itself was refused: no transaction is open, nothing to close.
+        touched.push(await refuse(db, { ...row, body }, { result: started.result }));
+        continue;
+      }
       if (started.stop) {
         if (started.result) {
           touched.push(await settle(db, { ...row, body }, { result: started.result }));
@@ -725,17 +918,10 @@ async function drain(db, scope, client, { now = () => new Date(), limit = 200 } 
       continue;
     }
     if (result.rc === RC.BAD) {
-      touched.push(await settle(db, sent, { state: STATE.REJECTED, result, attempts }));
+      touched.push(await refuse(db, sent, { result, attempts }));
       if (row.tid && STARTED_KINDS.includes(row.kind)) {
         // DE: the refused Tra did not close its TSE transaction; close it empty.
         await queueAbortOf(db, scope, row, body);
-      }
-      if (row.kind === 'void') {
-        // The registration was not cancelled: it stands, and can be voided again.
-        await collection(db).updateOne(
-          { _id: row.depends_on, voided_by: row._id },
-          { $unset: { voided_by: '' } }
-        );
       }
       continue;
     }
@@ -805,6 +991,7 @@ module.exports = {
   queueReturn,
   queueReprint,
   queueEvent,
+  findRow,
   lastOperatorEvent,
   drain,
   saleSnapshot,

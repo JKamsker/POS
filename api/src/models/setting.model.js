@@ -4756,6 +4756,13 @@ class SettingModel extends BaseModel {
       // Restore each document to its original collection
       let restoredCount = 0;
       const errors = [];
+      // Backup rows to remove afterwards: only those restored, never one that failed.
+      const restoredIds = [];
+      /* A restored sale's backup stays as a sync-only deletion marker: it is
+         what tells the till that registered the deleted sale with its fiscal
+         register (EFR) to void that registration, and it must reach that till
+         by sync before it may go. */
+      const tombstones = [];
 
       for (const doc of restoreDocs) {
         const collectionName = doc.document_name;
@@ -4778,21 +4785,31 @@ class SettingModel extends BaseModel {
             // Remove _id to let MongoDB generate a new one to avoid conflicts
             const insertData = { ...backupData };
             delete insertData._id;
+            let tombstone = false;
             if (collectionName === 'sales') {
-              /* Its fiscal registration was voided with the deletion. Restored,
-                 it is a new receipt for this installation's fiscal register. */
+              /* Its fiscal registration is voided with the deletion. Restored,
+                 it is a new receipt for this installation's fiscal register,
+                 so it must carry this installation's stamp: without one the
+                 restore is refused and the backup kept, to be retried. */
               delete insertData.efr;
               delete insertData.efr_returns;
+              delete insertData.origin_unresolved;
               const tag = await require('../utils/installation-tag').installationTag(
                 await BaseModel.getDb()
               );
-              if (tag) {
-                insertData.origin_installation = tag;
+              if (!tag) {
+                throw new Error('This till could not read its own installation code. Try again.');
               }
+              insertData.origin_installation = tag;
+              tombstone = true;
             }
 
-            const result = await targetCollection.insertOne(insertData);
+            await targetCollection.insertOne(insertData);
+            (tombstone ? tombstones : restoredIds).push(doc._id);
+            restoredCount++;
+            continue;
           }
+          restoredIds.push(doc._id);
           restoredCount++;
         } catch (docError) {
           console.error(
@@ -4807,9 +4824,37 @@ class SettingModel extends BaseModel {
         `📊 Restore summary: ${restoredCount} documents restored, ${errors.length} errors`
       );
 
-      // Delete from backup collection
-      await collection.deleteMany(condition);
+      // Delete from backup collection: what was restored, not what failed.
+      if (restoredIds.length) {
+        await collection.deleteMany({ $and: [condition, { _id: { $in: restoredIds } }] });
+      }
+      if (tombstones.length) {
+        await collection.updateMany({ $and: [condition, { _id: { $in: tombstones } }] }, [
+          {
+            $project: Object.fromEntries(
+              [
+                '_id',
+                'document_name',
+                'document_backup_date',
+                'original_updated_date',
+                'branch_id',
+                'branch_name',
+                'license',
+                'origin_installation',
+              ].map((key) => [key, 1])
+            ),
+          },
+          { $set: { body_discarded: true, restored_at: '$$NOW', updated_date: '$$NOW' } },
+        ]);
+      }
 
+      if (errors.length) {
+        return {
+          status: false,
+          data: { restored: restoredCount, errors },
+          message: `${restoredCount} restored, ${errors.length} not restored: ${errors[0].error}`,
+        };
+      }
       return {
         status: true,
         data: null,

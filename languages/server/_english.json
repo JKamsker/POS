@@ -1120,6 +1120,9 @@
   "Invalid card": [
     "src/services/authorization.service.js"
   ],
+  "Invalid cash entry": [
+    "src/repositories/register.repository.js"
+  ],
   "Invalid category id": [
     "src/repositories/sale.repository.js"
   ],

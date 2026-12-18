@@ -42,10 +42,21 @@ PosnicPro.efrSettings = {
         });
         $('#efr_country').html(html);
     },
+    /* Each load belongs to the branch selected when it started. A response
+       that arrives after a newer load (another branch) is dropped, and the
+       form cannot be saved until the current branch's settings are in it. */
+    _generation: 0,
+    _loaded: false,
     load: function () {
+        var generation = ++PosnicPro.efrSettings._generation;
+        PosnicPro.efrSettings._loaded = false;
+        PosnicPro.efrSettings._saved = null;
         PosnicPro.get({ url: 'efr/settings' }, function (response) {
-            var s = (response && response.data) || {};
+            if (generation !== PosnicPro.efrSettings._generation) return;
+            if (!response || response.type !== 'success') return;
+            var s = response.data || {};
             PosnicPro.efrSettings._saved = s;
+            PosnicPro.efrSettings._loaded = true;
             $('#efr_enabled').prop('checked', s.enabled === true);
             $('#efr_country').val(s.country || '');
             $('#efr_url').val(s.url || '');
@@ -60,10 +71,17 @@ PosnicPro.efrSettings = {
             $('#efr_operator_tins').val(PosnicPro.efrSettings._mapText(s.operator_tins));
             $('#efr_operator_ssns').val(PosnicPro.efrSettings._mapText(s.operator_ssns));
             $('#efr_non_taxable_group').val(s.non_taxable_group || 'E');
+            $('#efr_claim_unstamped').prop('checked', s.claim_unstamped !== false);
         });
         PosnicPro.efrSettings.loadStatus();
     },
     save: function () {
+        var t = PosnicPro.efrSettings._t;
+        if (!PosnicPro.efrSettings._loaded) {
+            PosnicPro.alert('error', t('lang_efr_not_loaded', 'The settings of this branch are still loading. Try again in a moment.'));
+            return;
+        }
+        var generation = PosnicPro.efrSettings._generation;
         var body = {
             enabled: $('#efr_enabled').is(':checked'),
             country: $('#efr_country').val(),
@@ -78,11 +96,12 @@ PosnicPro.efrSettings = {
             test: $('#efr_test').is(':checked'),
             operator_tins: PosnicPro.efrSettings._mapValue('operator_tins'),
             operator_ssns: PosnicPro.efrSettings._mapValue('operator_ssns'),
-            non_taxable_group: $('#efr_non_taxable_group').val() || 'E'
+            non_taxable_group: $('#efr_non_taxable_group').val() || 'E',
+            claim_unstamped: $('#efr_claim_unstamped').is(':checked')
         };
         PosnicPro.put({ url: 'efr/settings', data: JSON.stringify(body) }, function (response) {
             PosnicPro.alert(response.type, response.message);
-            if (response.type === 'success') { PosnicPro.efrSettings.load(); }
+            if (response.type === 'success' && generation === PosnicPro.efrSettings._generation) { PosnicPro.efrSettings.load(); }
         }, function (xhr) {
             var resp = {};
             try { resp = JSON.parse(xhr.responseText); } catch (e) { /* plain text */ }
@@ -92,7 +111,9 @@ PosnicPro.efrSettings = {
     loadStatus: function () {
         var esc = PosnicPro.efrSettings._esc;
         var t = PosnicPro.efrSettings._t;
+        var generation = PosnicPro.efrSettings._generation;
         PosnicPro.get({ url: 'efr/status' }, function (response) {
+            if (generation !== PosnicPro.efrSettings._generation) return;
             var s = (response && response.data) || {};
             PosnicPro.efrSettings._countries(s.countries, s.country || '');
             var p = s.profile || {};
@@ -172,23 +193,87 @@ $(document).on('posnic:branch-changed', function () {
 
 /*
  * A receipt printed again after the sale: registered as a duplicate where
- * the country asks for it (FR, SE - the server decides). The first print
- * straight after saving is not a reprint; sales.js marks it.
+ * the country asks for it (FR, SE - the server decides). Called only once a
+ * print was accepted. The first print of a new registration is not a
+ * reprint; sales.js marks it per sale.
+ *
+ * Every duplicate request carries an id of its own and is kept (in this
+ * browser) until the server has acknowledged it: a request that failed is
+ * sent again with the same id, so the server registers it once, however
+ * often it is resent.
  */
+PosnicPro.efrSettings._firstPrint = {};
 PosnicPro.efrSettings.afterPrint = function (saleId, data) {
     var efr = data && data.efr;
-    if (PosnicPro.efrSettings._firstPrint === String(saleId)) {
-        PosnicPro.efrSettings._firstPrint = null;
-        return;
+    var key = String(saleId);
+    var exemption = PosnicPro.efrSettings._firstPrint[key];
+    if (exemption !== undefined) {
+        delete PosnicPro.efrSettings._firstPrint[key];
+        /* Only for the registration it was made for: a later one is printed for the first time too. */
+        if (exemption === true || !efr || !efr.journal_id || exemption === String(efr.journal_id)) return;
     }
     if (!efr || efr.status !== 'registered') return;
     /* A double click on Print must not register the same duplicate twice. */
     var now = Date.now();
     var last = PosnicPro.efrSettings._lastReprint;
-    if (last && last.id === String(saleId) && now - last.at < 5000) return;
-    PosnicPro.efrSettings._lastReprint = { id: String(saleId), at: now };
-    PosnicPro.post({ url: 'efr/reprint/' + encodeURIComponent(saleId), data: JSON.stringify({}) }, function () {}, function () {});
+    if (last && last.id === key && now - last.at < 5000) return;
+    PosnicPro.efrSettings._lastReprint = { id: key, at: now };
+    var request = { saleId: key, requestId: PosnicPro.efrSettings._requestId(), at: now };
+    PosnicPro.efrSettings._pending(function (list) { list.push(request); });
+    PosnicPro.efrSettings._sendReprint(request, true);
 };
+
+PosnicPro.efrSettings._requestId = function () {
+    var random = window.crypto && window.crypto.getRandomValues
+        ? Array.prototype.map.call(window.crypto.getRandomValues(new Uint8Array(12)), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('')
+        : Math.random().toString(16).slice(2) + Date.now().toString(16);
+    return 'rp-' + random;
+};
+
+/* The duplicates not yet acknowledged by the server, kept across page loads. */
+PosnicPro.efrSettings._pending = function (change) {
+    var list = [];
+    try { list = JSON.parse(window.localStorage.getItem('posnic_efr_reprints') || '[]') || []; } catch (e) { list = []; }
+    if (!Array.isArray(list)) list = [];
+    if (change) {
+        change(list);
+        try { window.localStorage.setItem('posnic_efr_reprints', JSON.stringify(list)); } catch (e) { /* private mode */ }
+    }
+    return list;
+};
+
+PosnicPro.efrSettings._sendReprint = function (request, tell) {
+    var t = PosnicPro.efrSettings._t;
+    var forget = function () {
+        PosnicPro.efrSettings._pending(function (list) {
+            for (var i = list.length - 1; i >= 0; i--) { if (list[i].requestId === request.requestId) list.splice(i, 1); }
+        });
+    };
+    PosnicPro.post({
+        url: 'efr/reprint/' + encodeURIComponent(request.saleId),
+        data: JSON.stringify({ request_id: request.requestId })
+    }, function (response) {
+        if (response && response.type === 'success') { forget(); return; }
+        if (tell) PosnicPro.alert('error', (response && response.message) || t('lang_efr_reprint_failed', 'The reprint could not be registered with the fiscal register. It is sent again automatically.'));
+    }, function () {
+        if (tell) PosnicPro.alert('error', t('lang_efr_reprint_failed', 'The reprint could not be registered with the fiscal register. It is sent again automatically.'));
+    });
+};
+
+/* Unacknowledged duplicates are sent again (same id) every minute and when the page loads. */
+PosnicPro.efrSettings.resendReprints = function () {
+    var week = 7 * 24 * 60 * 60 * 1000;
+    var list = PosnicPro.efrSettings._pending(function (all) {
+        for (var i = all.length - 1; i >= 0; i--) { if (!(Date.now() - Number(all[i].at) < week)) all.splice(i, 1); }
+    });
+    list.forEach(function (request) {
+        PosnicPro.efrSettings._sendReprint(request, false);
+    });
+};
+$(function () {
+    setTimeout(PosnicPro.efrSettings.resendReprints, 5000);
+    setInterval(PosnicPro.efrSettings.resendReprints, 60000);
+});
 
 /* The EFR printed the fiscal receipt on the fiscal printer (IT, PL, SK, LT, HU):
    a second receipt from Posnic would be one the law does not know. A rejected
@@ -197,8 +282,11 @@ PosnicPro.efrSettings.printedFiscally = function (efr) {
     return !!efr && efr.fiscal_printer === true && efr.status !== 'rejected';
 };
 
-/* The first print after saving is not a reprint: remember the sale so afterPrint
-   skips it once. Set whenever the sale is saved, whether or not it auto-prints. */
-PosnicPro.efrSettings.markFirstPrint = function (saleId) {
-    if (saleId) { PosnicPro.efrSettings._firstPrint = String(saleId); }
+/* The first print of a NEW registration is not a reprint: remember it for that
+   sale (and that registration) so afterPrint skips it once. The server says
+   whether the save made a new one (efr.first_print); an unchanged edit does
+   not, and its next print is a duplicate. Exemptions of other sales stay. */
+PosnicPro.efrSettings.markFirstPrint = function (saleId, efr) {
+    if (!saleId || !efr || efr.first_print !== true) return;
+    PosnicPro.efrSettings._firstPrint[String(saleId)] = efr.journal_id ? String(efr.journal_id) : true;
 };

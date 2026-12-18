@@ -188,6 +188,14 @@ router.post('/event', async (req, res) => {
     if (!outcome) {
       return fail(res, 'Fiscalization (EFR) is switched off for this branch');
     }
+    if (outcome.status === 'rejected') {
+      // Refused for good: not waiting, and the EFR's own reason is what the person needs.
+      return res.status(422).json({
+        type: 'error',
+        message: `Refused by the EFR: ${outcome.message || outcome.error_code || 'no reason given'}`,
+        data: outcome,
+      });
+    }
     return ok(
       res,
       outcome,
@@ -217,6 +225,10 @@ router.post('/reprint/:saleId', async (req, res) => {
       {
         db: await dbOf(),
         reason: String(req.body?.reason || 'Reprint').slice(0, 120),
+        // The till's own id for this duplicate, reused when it resends it.
+        requestId: /^[A-Za-z0-9-]{8,80}$/.test(String(req.body?.request_id || ''))
+          ? String(req.body.request_id)
+          : '',
         budgetMs: ROUTE_BUDGET_MS,
       }
     );

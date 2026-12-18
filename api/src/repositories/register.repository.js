@@ -762,6 +762,8 @@ class RegisterRepository {
       const collection = await this.model.getCollection('cashregister');
 
       const cashInOutCollectionData = {
+        // Names this movement for later writes (its fiscal registration, EFR).
+        entry_id: new ObjectId().toHexString(),
         cashin_amount: parseFloat(data.in_amount) || 0.0,
         cashout_amount: parseFloat(data.out_amount) || 0.0,
         cashin_description: (data.in_description || '').trim(),
@@ -824,14 +826,22 @@ class RegisterRepository {
         lock_device_id: String(data.lock_device_id || 'unknown'),
       };
 
-      // Use $unset to remove the specific array element by index
-      const result = await collection.updateOne(filter, {
-        $unset: {
-          [`cashInOutDetail.${data.index}`]: 1,
-        },
-      });
+      /* Remove the element by index and get back the one actually removed, in
+         one step: two deletes racing on the same index must each learn which
+         entry they took (the fiscal reversal is built from it). */
+      const index = Number(data.index);
+      if (!Number.isInteger(index) || index < 0) {
+        return { status: false, statusCode: 400, data: '', message: 'Invalid cash entry' };
+      }
+      const before = await collection.findOneAndUpdate(
+        { ...filter, [`cashInOutDetail.${index}`]: { $exists: true, $ne: null } },
+        { $unset: { [`cashInOutDetail.${index}`]: 1 } },
+        { returnDocument: 'before', projection: { cashInOutDetail: 1 } }
+      );
+      const previous = before && before.value !== undefined ? before.value : before;
+      const removed = previous ? (previous.cashInOutDetail || [])[index] || null : null;
 
-      if (!result.matchedCount) {
+      if (!previous) {
         return {
           status: false,
           statusCode: 409,
@@ -850,6 +860,7 @@ class RegisterRepository {
       return {
         status: true,
         data: {},
+        removed,
         message: SUCCESS_MESSAGES.REGISTER_CASH_ENTRY_DELETED,
       };
     } catch (error) {

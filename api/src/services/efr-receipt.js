@@ -310,17 +310,25 @@ function spread(minor, weights) {
   return shares;
 }
 
-/* "Anna=123" looked up by operator id first, then by name. */
+/* "Anna=123" looked up by operator id first; a name entry only when no id entry matches. */
 function lookupOperator(map, id, name) {
   if (!map || typeof map !== 'object') {
     return '';
   }
-  const wanted = [String(id || ''), String(name || '')]
-    .map((value) => value.trim().toLowerCase())
-    .filter(Boolean);
-  for (const [key, value] of Object.entries(map)) {
-    if (wanted.includes(String(key).trim().toLowerCase())) {
-      return clean(value, 40);
+  const entries = Object.entries(map).map(([key, value]) => [
+    String(key).trim().toLowerCase(),
+    value,
+  ]);
+  for (const wanted of [id, name]) {
+    const key = String(wanted || '')
+      .trim()
+      .toLowerCase();
+    if (!key) {
+      continue;
+    }
+    const found = entries.find(([entry]) => entry === key);
+    if (found) {
+      return clean(found[1], 40);
     }
   }
   return '';
@@ -413,11 +421,29 @@ function actorFields(settings, actor, now) {
   return out;
 }
 
+/*
+ * Who a sale's receipt is issued by: an id and a name of the SAME person. A
+ * paid-bill correction keeps the seller in user_id/user_name and records the
+ * corrector in updated_by_id/updated_by, so the two must never be mixed.
+ */
 function saleActor(sale) {
-  return {
-    id: sale.updated_by_id || sale.user_id || sale.created_by_id,
-    name: sale.user_name || sale.updated_by || sale.created_by,
-  };
+  if (!sale) {
+    return {};
+  }
+  const pairs = [
+    [sale.updated_by_id, sale.updated_by],
+    [sale.user_id, sale.user_name],
+    [sale.created_by_id, sale.created_by],
+  ];
+  for (const [id, name] of pairs) {
+    if (id) {
+      // updated_by is sometimes the id again; the seller's name only fits the seller's id.
+      const sameAsSeller = String(id) === String(sale.user_id || '');
+      const named = name && String(name) !== String(id) ? name : '';
+      return { id, name: named || (sameAsSeller ? sale.user_name : '') || '' };
+    }
+  }
+  return { name: sale.user_name || sale.updated_by || sale.created_by || '' };
 }
 
 /* One sold (or returned, with sign -1) line as a Pos, plus its line discount. */
@@ -557,11 +583,12 @@ function orderTime(sale) {
  * @param {object} settings  { country, tl, tt, taxId, test, taxGroups,
  *                             paymentGroups, defaultPaymentGroup,
  *                             operatorTins, operatorSsns, currencyDigits }
- * @param {{ now?: Date, tid?: string }} [options] tid: the TSE transaction
- *   id from TraS (DE)
+ * @param {{ now?: Date, tid?: string, actor?: object }} [options] tid: the TSE
+ *   transaction id from TraS (DE); actor: { id, name } of the operator issuing
+ *   it (a correction's), else the sale's own
  * @returns {{ body: object, digest: string }}
  */
-function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' } = {}) {
+function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '', actor } = {}) {
   const digits = digitsOf(settings);
   const profile = countryProfile(settings.country);
   const posA = [];
@@ -694,7 +721,8 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '' 
     payA.push({ _: 'Pay', Dsc: 'Change', PayG: 'change', Amt: money(remainderMinor, digits) });
   }
 
-  const esr = header(settings, saleActor(sale), { now });
+  // The acting operator (a correction's) when given, else the sale's own.
+  const esr = header(settings, hasActor(actor) ? actor : saleActor(sale), { now });
   esr.T = money(totalMinor, digits);
   const table = clean(sale.table_number, 40);
   if (table) {
@@ -1001,6 +1029,7 @@ module.exports = {
   buildReprintTransaction,
   buildNullReceipt,
   contentDigest,
+  saleActor,
   efrDate,
   paymentGroupFor,
   taxGroupFor,

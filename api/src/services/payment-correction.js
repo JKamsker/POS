@@ -172,6 +172,12 @@ async function recover(db, c, id) {
           payment_mode,
           updated_date: new Date(),
           updated_by: job.actor,
+          updated_by_id: ObjectId.isValid(job.actorId) ? new ObjectId(job.actorId) : job.actorId,
+          /* The changed tender is a corrected fiscal receipt (EFR). Marked with
+             the change itself, so a stop before the fiscal call, a replay or a
+             completion through read() still reaches the fiscal register: its
+             sweep takes up every sale marked so. */
+          ...(sale.efr && typeof sale.efr === 'object' ? { 'efr.dirty': 'edit' } : {}),
         },
         $push: {
           payment_corrections: {

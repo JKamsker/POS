@@ -287,9 +287,10 @@ async function main() {
   const releaseExtensions = await require('./src/services/extension-shard-runtime').start({ tenants: byHost.values() });
   app.locals.releaseExtensionRuntime = releaseExtensions;
   require('./src/services/ask-posnic-runner.service').start({ tenants: () => byHost.values() });
-  // Fiscal receipts (EFR) waiting in any shop are resent; once per shop database.
+  // Fiscal receipts (EFR) waiting in a served shop are resent; suspended or removed shops send nothing.
   const recoverEfr = () => {
-    for (const t of byHost.values()) require('./src/services/efr-fiscalization').startBackgroundRecovery(t.db);
+    const active = [...new Set([...byHost.values()].filter((t) => !t.suspended).map((t) => t.db))];
+    require('./src/services/efr-fiscalization').reconcileRecovery(active);
   };
   recoverEfr();
   setInterval(() => {

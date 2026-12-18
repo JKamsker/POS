@@ -368,6 +368,11 @@ module.exports = async function startServer(options = {}) {
       console.error('[EXTENSIONS] Could not read installed packages:', error.code || error.message);
     }
 
+    // Fiscal receipts (EFR) left waiting before the till was closed are resent
+    // without waiting for the next sale; api/server.js, which does it on a
+    // server, is not executed here.
+    require(path.join(apiPath, 'src/services/efr-fiscalization')).startBackgroundRecovery(mongoose.connection.db);
+
     // Start Express server
     const PORT = process.env.PORT || 5555;
     const server = app.listen(PORT);

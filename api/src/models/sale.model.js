@@ -813,6 +813,15 @@ const saleSchema = new mongoose.Schema(
     origin_installation: {
       type: String,
     },
+    /*
+     * The installation's code could not be read when this sale was written.
+     * Kept apart from a sale that never had a stamp (written before stamps
+     * existed): no till claims it for fiscal registration on that ground; its
+     * bill number, which carries the code of the till that made it, decides.
+     */
+    origin_unresolved: {
+      type: Boolean,
+    },
 
     // The invoice this sale was recorded from (INVOICING_MODULE_DESIGN).
     // Same lesson as invoice_key: the schema is strict, so an undeclared
@@ -875,6 +884,8 @@ saleSchema.pre('save', async function () {
     );
     if (tag) {
       this.origin_installation = tag;
+    } else {
+      this.origin_unresolved = true;
     }
   }
 });
@@ -2462,6 +2473,11 @@ Sale.kioskOrderModel = async function (data) {
       await require('../utils/installation-tag').installationTag(
         currentConnection(mongoose.connection).db
       );
+    if (!saleCollectionData.origin_installation) {
+      // Unresolved, not unstamped: see origin_unresolved in the schema.
+      delete saleCollectionData.origin_installation;
+      saleCollectionData.origin_unresolved = true;
+    }
     const insertOneResult = await saleCollection.insertOne(saleCollectionData);
 
     const saleAddData = {

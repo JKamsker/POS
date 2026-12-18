@@ -45,6 +45,8 @@ const journal = require('./efr-fiscal-journal');
 const { installationTag } = require('../utils/installation-tag');
 
 const { PAYMENT_GROUPS, DEFAULT_PAYMENT_GROUP, DEFAULT_NON_TAXABLE_GROUP } = receipt;
+/* The sale's own operator: id and name of one person (efr-receipt.saleActor). */
+const { saleActor } = receipt;
 
 const SETTINGS = 'efr_settings';
 const RETRY_INTERVAL_MS = 60 * 1000;
@@ -55,6 +57,7 @@ const CHECKOUT_BUDGET_MS = Number(process.env.EFR_CHECKOUT_BUDGET_MS) || 20 * 10
 const HOOK_BUDGET_MS = Number(process.env.EFR_HOOK_BUDGET_MS) || 5 * 1000;
 /* How far back the sweep looks for sales of this till deleted on another one. */
 const DELETED_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const DELETED_PAGE = 200;
 
 const DEFAULTS = Object.freeze({
   enabled: false,
@@ -71,6 +74,8 @@ const DEFAULTS = Object.freeze({
   non_taxable_group: DEFAULT_NON_TAXABLE_GROUP,
   operator_tins: {},
   operator_ssns: {},
+  // This till registers sales that carry no till stamp (see ownerOf).
+  claim_unstamped: true,
 });
 
 function isTrue(value) {
@@ -179,6 +184,7 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
     non_taxable_group: nonTaxable,
     operator_tins: parseMap(merged.operator_tins, identifier),
     operator_ssns: parseMap(merged.operator_ssns, identifier),
+    claim_unstamped: merged.claim_unstamped === undefined ? true : isTrue(merged.claim_unstamped),
   };
 }
 
@@ -261,6 +267,10 @@ function isCompleted(sale) {
   if (process === 'Hold') {
     return false;
   }
+  // A customer's cancellation keeps the lines but is no receipt (sale.repository cancelOrder).
+  if (process.toLowerCase() === 'cancelled') {
+    return false;
+  }
   if (process === 'KOT' && String(sale.payment_status || '') !== 'Paid') {
     return false;
   }
@@ -298,24 +308,72 @@ function forget(scope) {
  * entry point calls this; the first call loads all enabled branches.
  */
 const recovered = new WeakSet();
+/* A failed discovery (MongoDB not up yet ...) is tried again, waiting longer each time. */
+const DISCOVERY_RETRY_MS = 15 * 1000;
+const DISCOVERY_RETRY_MAX_MS = 10 * 60 * 1000;
+const discoveryFailures = new WeakMap();
 async function startBackgroundRecovery(givenDb) {
   let db = givenDb;
   try {
     db = db || (await require('../models/base.model').getDb());
     // Once per database: a shard serves many shops, each with its own.
-    if (!db || recovered.has(db)) {
+    if (!db || recovered.has(db) || !mayRecover(db)) {
       return;
     }
     recovered.add(db);
     const rows = await db.collection(SETTINGS).find({ enabled: true }).toArray();
+    discoveryFailures.delete(db);
     for (const row of rows) {
       remember(db, { license: String(row.license), branchId: String(row.branch_id) });
     }
   } catch (error) {
+    console.warn('[efr] could not load branches for background retry:', error.message);
     if (db) {
       recovered.delete(db);
+      scheduleDiscovery(db);
     }
-    console.warn('[efr] could not load branches for background retry:', error.message);
+  }
+}
+
+function scheduleDiscovery(db) {
+  const failures = (discoveryFailures.get(db) || 0) + 1;
+  discoveryFailures.set(db, failures);
+  const wait = Math.min(DISCOVERY_RETRY_MS * 2 ** (failures - 1), DISCOVERY_RETRY_MAX_MS);
+  const retry = setTimeout(() => {
+    startBackgroundRecovery(db);
+  }, wait);
+  if (typeof retry.unref === 'function') {
+    retry.unref();
+  }
+}
+
+/*
+ * SHARD: only shops that are served may send. The registry refresh passes the
+ * databases of the active (not suspended, not removed) shops; any other shop's
+ * retries stop, and none start, until it is active again. A single-shop
+ * server never calls this, and everything may recover there.
+ */
+let activeDatabases = null;
+function mayRecover(db) {
+  return !activeDatabases || activeDatabases.has(db);
+}
+
+function reconcileRecovery(databases) {
+  const previous = activeDatabases || new Set();
+  activeDatabases = new Set((databases || []).filter(Boolean));
+  for (const db of previous) {
+    if (!activeDatabases.has(db)) {
+      // Discovered again from scratch if the shop comes back.
+      recovered.delete(db);
+    }
+  }
+  for (const [key, entry] of known.entries()) {
+    if (!activeDatabases.has(entry.db)) {
+      known.delete(key);
+    }
+  }
+  for (const db of activeDatabases) {
+    startBackgroundRecovery(db);
   }
 }
 
@@ -324,6 +382,9 @@ async function startBackgroundRecovery(givenDb) {
 const retrying = new Set();
 
 function remember(db, scope) {
+  if (!mayRecover(db)) {
+    return;
+  }
   known.set(scopeKey(scope), { db, scope });
   if (!timer) {
     timer = setInterval(() => {
@@ -434,15 +495,24 @@ async function sweep(db, scope, settings, branch) {
     branchIds.push(new ObjectId(scope.branchId));
   }
   const mine = await installationTag(db);
-  const owner = mine
-    ? { origin_installation: { $in: [mine, null, ''] } }
-    : { origin_installation: { $in: [null, ''] } };
+  if (!mine) {
+    // Which sales are this till's cannot be told right now: decide nothing.
+    return 0;
+  }
+  const unstamped = { origin_installation: { $in: [null, ''] } };
+  const owner = {
+    $or: [
+      { origin_installation: mine },
+      { ...unstamped, sales_id: new RegExp(`(^|-)${escapeRegex(mine)}(-|$)`, 'i') },
+      ...(claimsUnstamped(settings) ? [{ ...unstamped, origin_unresolved: { $ne: true } }] : []),
+    ],
+  };
   const missing = await db
     .collection('sales')
     .find({
       branch_id: { $in: branchIds },
       // The completion filter belongs in the query: unfinished sales must not fill the limit.
-      sale_process: { $ne: 'Hold' },
+      sale_process: { $nin: ['Hold', 'cancelled', 'Cancelled'] },
       $nor: [{ sale_process: 'KOT', payment_status: { $ne: 'Paid' } }],
       $and: [
         owner,
@@ -467,13 +537,18 @@ async function sweep(db, scope, settings, branch) {
   let queued = 0;
   for (const sale of missing.filter(isCompleted)) {
     try {
+      if (!sale.origin_installation && !(await ownSale(db, sale, settings))) {
+        continue;
+      }
       const dirty = sale.efr && sale.efr.dirty;
       let row = null;
       if (dirty !== 'return') {
         await ensureLoggedIn(db, scope, prepared, saleActor(sale));
         row = await journal.queueSale(db, scope, sale, prepared, { actor: saleActor(sale) });
       }
-      if (dirty) {
+      /* Returns go right after their sale: also those made before the sale
+         itself reached the journal (a return of a sweep-only sale). */
+      if (dirty || hasReturns(sale)) {
         await queueReturns(db, scope, sale, prepared);
         row = row || (await journal.activeRegistration(db, scope, sale._id));
       }
@@ -509,7 +584,9 @@ async function voidDeletedElsewhere(db, scope, prepared, branchIds, mine, since)
     return;
   }
   const from = new Date(Math.max(since.getTime(), Date.now() - DELETED_LOOKBACK_MS));
-  const deleted = await db
+  /* Every copy in the window is looked at, in pages: copies already voided
+     must not hide a later one that still needs its void. */
+  const copies = db
     .collection('recycle_bin')
     .find(
       {
@@ -520,24 +597,39 @@ async function voidDeletedElsewhere(db, scope, prepared, branchIds, mine, since)
       },
       { projection: { _id: 1 } }
     )
-    .limit(200)
-    .toArray();
-  if (!deleted.length) {
-    return;
-  }
-  const standing = await db.collection(journal.COLLECTION).distinct('sale_id', {
-    license: scope.license,
-    branch_id: scope.branchId,
-    kind: 'sale',
-    sale_id: { $in: deleted.map((row) => String(row._id)) },
-    voided_by: { $exists: false },
-    state: { $in: [journal.STATE.PENDING, journal.STATE.REGISTERED] },
-  });
-  for (const saleId of standing) {
-    if (!(await loadSale(db, saleId))) {
-      await journal.queueVoid(db, scope, saleId, { settings: prepared });
+    .sort({ _id: 1 })
+    .batchSize(DELETED_PAGE);
+  let page = [];
+  const flush = async () => {
+    const ids = page.map((row) => String(row._id));
+    page = [];
+    const standing = await db.collection(journal.COLLECTION).distinct('sale_id', {
+      license: scope.license,
+      branch_id: scope.branchId,
+      kind: 'sale',
+      sale_id: { $in: ids },
+      voided_by: { $exists: false },
+      state: { $in: [journal.STATE.PENDING, journal.STATE.REGISTERED] },
+    });
+    for (const saleId of standing) {
+      if (!(await loadSale(db, saleId))) {
+        await journal.queueVoid(db, scope, saleId, { settings: prepared });
+      }
+    }
+  };
+  for await (const copy of copies) {
+    page.push(copy);
+    if (page.length >= DELETED_PAGE) {
+      await flush();
     }
   }
+  if (page.length) {
+    await flush();
+  }
+}
+
+function hasReturns(sale) {
+  return Array.isArray(sale?.items_return) && sale.items_return.some((entry) => entry?.returnArray);
 }
 
 /* Every return a sale carries, queued once each (journal.queueReturn is idempotent). */
@@ -637,13 +729,94 @@ function snapshotOf(row, touched) {
   return { snapshot: journal.saleSnapshot(mine || row), sent: Boolean(mine) };
 }
 
-/* Was this sale made on this installation? Unstamped sales count as ours. */
-async function isOwnSale(db, sale) {
-  if (!sale || !sale.origin_installation) {
-    return true;
-  }
+/*
+ * WHICH TILL REGISTERS A SALE. Exactly one installation may, so:
+ *
+ *   - a stamped sale (`origin_installation`) belongs to the till that made it;
+ *   - an unstamped one whose bill number carries this till's code (every till
+ *     puts its code into its bill numbers, SaleRepository.buildSalesId) is
+ *     this till's;
+ *   - any other unstamped one (written before stamping existed, or by a path
+ *     that does not stamp) belongs to the till set to take unstamped sales
+ *     (`claim_unstamped`, on by default; switch it off on every other till
+ *     of a branch with several fiscal registers). That till stamps it before
+ *     registering it, and the stamp syncs, so the others see it as claimed;
+ *   - a sale whose stamp could not be read when it was written
+ *     (`origin_unresolved`) is never claimed: only its bill number decides.
+ *
+ * When this till's own code cannot be read right now nothing is decided
+ * ('unknown'): the fiscal work waits for the next sweep.
+ */
+const OWNER = Object.freeze({ MINE: 'mine', FOREIGN: 'foreign', UNKNOWN: 'unknown' });
+
+function billNumberCarries(number, tag) {
+  const wanted = String(tag || '').toUpperCase();
+  return (
+    Boolean(wanted) &&
+    String(number || '')
+      .toUpperCase()
+      .split('-')
+      .some((part) => part.trim() === wanted)
+  );
+}
+
+function escapeRegex(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function claimsUnstamped(settings) {
+  return Boolean(settings && settings.enabled && settings.claim_unstamped !== false);
+}
+
+async function ownerOf(db, sale, settings) {
   const mine = await installationTag(db);
-  return !mine || sale.origin_installation === mine;
+  if (!mine) {
+    return { owner: OWNER.UNKNOWN, mine };
+  }
+  if (sale.origin_installation) {
+    return { owner: sale.origin_installation === mine ? OWNER.MINE : OWNER.FOREIGN, mine };
+  }
+  if (billNumberCarries(sale.sales_id, mine)) {
+    return { owner: OWNER.MINE, mine, claim: true };
+  }
+  if (sale.origin_unresolved || !claimsUnstamped(settings)) {
+    return { owner: OWNER.FOREIGN, mine };
+  }
+  return { owner: OWNER.MINE, mine, claim: true };
+}
+
+/*
+ * Stamp an unstamped sale with this till before registering it. False when
+ * another till's stamp got there first (it then registers it).
+ */
+async function claimSale(db, sale, mine) {
+  await db.collection('sales').updateOne(
+    {
+      _id: sale._id,
+      $or: [
+        { origin_installation: { $exists: false } },
+        { origin_installation: { $in: [null, ''] } },
+      ],
+    },
+    { $set: { origin_installation: mine }, $unset: { origin_unresolved: '' } }
+  );
+  const stored = await db
+    .collection('sales')
+    .findOne({ _id: sale._id }, { projection: { origin_installation: 1 } });
+  if (!stored || stored.origin_installation !== mine) {
+    return false;
+  }
+  sale.origin_installation = mine;
+  return true;
+}
+
+/* Is this sale this till's to register (claiming it when unstamped)? */
+async function ownSale(db, sale, settings) {
+  const decided = await ownerOf(db, sale, settings);
+  if (decided.owner !== OWNER.MINE) {
+    return false;
+  }
+  return decided.claim ? claimSale(db, sale, decided.mine) : true;
 }
 
 /*
@@ -686,11 +859,12 @@ async function afterSaleSaved(
   if (!sale) {
     return null;
   }
+  const settings = await readSettings(db, scope);
   // Whether or not this till fiscalizes: a registered sale of another till changed.
-  if (!(await isOwnSale(db, sale))) {
+  const decided = await ownerOf(db, sale, settings);
+  if (decided.owner !== OWNER.MINE) {
     return flagForOrigin(db, sale, 'edit');
   }
-  const settings = await readSettings(db, scope);
   if (!settings.enabled) {
     return null;
   }
@@ -712,6 +886,10 @@ async function afterSaleSaved(
   );
   if (printer && outcome && typeof outcome === 'object') {
     outcome.fiscal_printer = true;
+  }
+  // Still sending: a sale that never had a registration has certainly not been printed.
+  if (outcome && outcome.error_code === '#SLOW' && !sale.efr) {
+    outcome.first_print = true;
   }
   return outcome;
 }
@@ -759,6 +937,10 @@ function saveTask(saleId, context, givenDb, actor) {
     if (!sale) {
       return null;
     }
+    // Decided again inside the queue, and an unstamped sale is claimed before anything is sent.
+    if (!(await ownSale(db, sale, settings))) {
+      return flagForOrigin(db, sale, 'edit');
+    }
     const branch = context.branchSettings || (await loadBranch(db, scope));
     if (!isCompleted(sale)) {
       if (countryProfile(settings.country).startTransaction && sale.items?.length) {
@@ -790,15 +972,14 @@ function saveTask(saleId, context, givenDb, actor) {
     // Pending (or the standing registration) on the sale before the EFR is asked.
     await writeSaleEfr(db, sale._id, saleEfr(row, settings));
     const touched = await drainScope(db, scope, settings);
-    return snapshotOf(row, touched).snapshot;
+    const outcome = snapshotOf(row, touched).snapshot;
+    /* A registration this save made has not been printed yet; an unchanged
+       one has, so its next print is a duplicate (FR, SE). Not stored. */
+    if (!(sale.efr && sale.efr.journal_id === row._id)) {
+      outcome.first_print = true;
+    }
+    return outcome;
   });
-}
-
-function saleActor(sale) {
-  return {
-    id: sale.updated_by_id || sale.user_id || sale.created_by_id,
-    name: sale.user_name || sale.updated_by || sale.created_by,
-  };
 }
 
 /*
@@ -830,9 +1011,18 @@ function hasActor(actor) {
 async function queueVoids(db, scope, sales, prepared, { actor, hold }) {
   const ids = [];
   for (const sale of sales) {
-    if (sale && sale._id && (await isOwnSale(db, sale))) {
-      ids.push(String(sale._id));
+    if (!sale || !sale._id) {
+      continue;
     }
+    /* A sale stamped by another till is voided by that till. An unstamped one
+       is voided here only if this till's journal holds its registration. */
+    if (sale.origin_installation) {
+      const decided = await ownerOf(db, sale, null);
+      if (decided.owner !== OWNER.MINE) {
+        continue;
+      }
+    }
+    ids.push(String(sale._id));
   }
   if (ids.length && hasActor(actor)) {
     await ensureLoggedIn(db, scope, prepared, actor);
@@ -925,13 +1115,24 @@ async function afterSaleReturned(
   if (!sale) {
     return null;
   }
-  if (!(await isOwnSale(db, sale))) {
+  const decided = await ownerOf(db, sale, await readSettings(db, scope));
+  if (decided.owner !== OWNER.MINE) {
     await flagForOrigin(db, sale, 'return');
     return null;
   }
   const work = whenEnabled(context, db, null, async ({ settings }) => {
     const fresh = await loadSale(db, saleId);
-    const prepared = receiptSettings(settings, await loadBranch(db, scope));
+    if (fresh && !(await ownSale(db, fresh, settings))) {
+      await flagForOrigin(db, fresh, 'return');
+      return null;
+    }
+    const branch = await loadBranch(db, scope);
+    const prepared = receiptSettings(settings, branch);
+    if (fresh && !(await journal.activeRegistration(db, scope, fresh._id))) {
+      /* The sale itself never reached the journal (saved by a path without
+         the hook): the sweep registers it first and queues this return after it. */
+      await sweep(db, scope, settings, branch);
+    }
     const last = await queueReturns(db, scope, fresh, prepared);
     const touched = await drainScope(db, scope, settings);
     if (!last) {
@@ -948,7 +1149,8 @@ const EVENT_KINDS = ['opening', 'cash_in', 'cash_out', 'z', 'x', 'login', 'logou
  * A fiscal event without a sale.
  *
  * @param {object} event { type: opening|cash_in|cash_out|z|x|login|logout|null,
- *                         amount, description, reason, actor: { id, name } }
+ *                         amount, description, reason, actor: { id, name },
+ *                         reverses: journal id of the pay-in/out this undoes }
  * @returns the journal outcome { status, fn, message ... } or null when off
  */
 async function recordEvent(context, event = {}, { db: givenDb, budgetMs = HOOK_BUDGET_MS } = {}) {
@@ -958,6 +1160,19 @@ async function recordEvent(context, event = {}, { db: givenDb, budgetMs = HOOK_B
   const work = whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
     const prepared = receiptSettings(settings, await loadBranch(db, scope));
     const actor = event.actor || {};
+    let reversed = null;
+    if (event.reverses) {
+      /* Only a movement that went to the fiscal register is reversed there:
+         one recorded while the EFR was off, or refused by it, never was. */
+      reversed = await journal.findRow(db, scope, event.reverses);
+      if (
+        !reversed ||
+        reversed.kind !== 'cash' ||
+        ![journal.STATE.PENDING, journal.STATE.REGISTERED].includes(reversed.state)
+      ) {
+        return null;
+      }
+    }
     if (event.type !== 'login' && event.type !== 'logout') {
       await ensureLoggedIn(db, scope, prepared, actor);
     }
@@ -991,6 +1206,7 @@ async function recordEvent(context, event = {}, { db: givenDb, budgetMs = HOOK_B
       label: event.type,
       body,
       settings: prepared,
+      dependsOn: reversed ? reversed._id : null,
     });
     const touched = await drainScope(db, scope, settings);
     return snapshotOf(row, touched).snapshot;
@@ -1033,7 +1249,7 @@ async function reprint(
   saleId,
   context = {},
   actor = null,
-  { db: givenDb, reason, budgetMs = HOOK_BUDGET_MS } = {}
+  { db: givenDb, reason, requestId = '', budgetMs = HOOK_BUDGET_MS } = {}
 ) {
   const work = whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
     if (!countryProfile(settings.country).reprint) {
@@ -1047,6 +1263,7 @@ async function reprint(
       actor,
       reason,
       settings: prepared,
+      requestId,
     });
     if (!row) {
       return null;
@@ -1195,6 +1412,7 @@ module.exports = {
   cancelSalesDeletion,
   afterSalesDeleted,
   startBackgroundRecovery,
+  reconcileRecovery,
   afterSaleReturned,
   recordEvent,
   reprint,

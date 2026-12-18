@@ -884,6 +884,8 @@ class BaseModel {
                   'branch_id',
                   'branch_name',
                   'license',
+                  // Tells the till that registered a deleted sale with its fiscal register to void it.
+                  'origin_installation',
                 ].includes(key)
               ) {
                 delete backupTable[key];

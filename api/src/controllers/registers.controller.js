@@ -369,20 +369,22 @@ class RegistersController extends BaseController {
             device_id: req.body.lock_device_id,
           });
         }
+        const fiscal = {};
         if (inAmt > 0) {
-          await registerEfr(efrScope, req, {
+          fiscal.efr_in = await registerEfr(efrScope, req, {
             type: 'cash_in',
             amount: inAmt,
             description: (req.body.in_description || '').trim(),
           });
         }
         if (outAmt > 0) {
-          await registerEfr(efrScope, req, {
+          fiscal.efr_out = await registerEfr(efrScope, req, {
             type: 'cash_out',
             amount: outAmt,
             description: (req.body.out_description || '').trim(),
           });
         }
+        await this.noteFiscalMovement(req.body.cash_register_id, result.data?.entry_id, fiscal);
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 400, result.data);
@@ -393,22 +395,30 @@ class RegistersController extends BaseController {
     }
   }
 
-  /* The cash in/out entry a delete is about to remove, for its fiscal reversal. Never throws. */
-  async cashEntryOf(body) {
+  /*
+   * Which fiscal journal row each direction of a cash entry went to (EFR), kept
+   * on the entry, so deleting it reverses exactly that movement and nothing
+   * that never reached the fiscal register. Never throws.
+   */
+  async noteFiscalMovement(registerId, entryId, fiscal) {
     try {
       const { ObjectId } = require('mongodb');
-      const index = Number(body?.index);
-      if (!ObjectId.isValid(String(body?.register_id)) || !Number.isInteger(index) || index < 0) {
-        return null;
+      const set = {};
+      for (const [field, outcome] of Object.entries(fiscal || {})) {
+        if (outcome && outcome.journal_id) {
+          set[`cashInOutDetail.$.${field}`] = String(outcome.journal_id);
+        }
+      }
+      if (!entryId || !Object.keys(set).length || !ObjectId.isValid(String(registerId))) {
+        return;
       }
       const collection = await this.registerModel.getCollection('cashregister');
-      const register = await collection.findOne(
-        { _id: new ObjectId(String(body.register_id)) },
-        { projection: { cashInOutDetail: 1 } }
+      await collection.updateOne(
+        { _id: new ObjectId(String(registerId)), 'cashInOutDetail.entry_id': entryId },
+        { $set: set }
       );
-      return (register?.cashInOutDetail || [])[index] || null;
     } catch (error) {
-      return null;
+      console.error('[efr] cash movement reference not stored:', error.message);
     }
   }
 
@@ -418,26 +428,30 @@ class RegistersController extends BaseController {
       await this.setRequestContext(req);
       const efrScope = efrScopeOf(req);
       req.body.lock_device_id = getRequestDeviceId(req);
-      const entry = await this.cashEntryOf(req.body);
       const result = await this.service.deleteCashInOut(req.body);
 
       if (result.status === true) {
-        // Already sent to the fiscal register as a pay-in/out: register the reversal.
+        /* The entry the delete actually removed. A direction that went to the
+           fiscal register as a pay-in/out is reversed there; one recorded
+           while the EFR was off (no reference) is not. */
+        const entry = result.removed;
         if (entry) {
           const cashIn = parseFloat(entry.cashin_amount) || 0;
           const cashOut = parseFloat(entry.cashout_amount) || 0;
-          if (cashIn > 0) {
+          if (cashIn > 0 && entry.efr_in) {
             await registerEfr(efrScope, req, {
               type: 'cash_out',
               amount: cashIn,
               description: 'Cash in deleted',
+              reverses: entry.efr_in,
             });
           }
-          if (cashOut > 0) {
+          if (cashOut > 0 && entry.efr_out) {
             await registerEfr(efrScope, req, {
               type: 'cash_in',
               amount: cashOut,
               description: 'Cash out deleted',
+              reverses: entry.efr_out,
             });
           }
         }

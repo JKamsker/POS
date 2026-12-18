@@ -14696,9 +14696,15 @@ class SalesRepository {
   async insertSaleWithFreshNumber(salesCollection, document, branchId, { attempts = 5 } = {}) {
     document.origin = require('../utils/sale-origin').stamp(document);
     if (!document.origin_installation) {
-      document.origin_installation = await require('../utils/installation-tag').installationTag(
+      const tag = await require('../utils/installation-tag').installationTag(
         await BaseModel.getDb()
       );
+      if (tag) {
+        document.origin_installation = tag;
+      } else {
+        // Unresolved, not unstamped: see origin_unresolved in models/sale.model.js.
+        document.origin_unresolved = true;
+      }
     }
     if (document.license && branchId) {
       const settings = (await BaseModel.getDb()).collection('settings');

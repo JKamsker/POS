@@ -5711,5 +5711,9 @@
   "lang_rd_fiscal_pending": "Fiskalische Registrierung ausstehend",
   "lang_rd_fiscal_qr_code": "Fiskal-QR-Code",
   "lang_rd_not_fiscal_receipt": "Kein Fiskalbeleg - der Fiskalbeleg wurde vom Fiskaldrucker gedruckt",
-  "lang_rd_not_fiscally_registered": "Nicht fiskalisch registriert"
+  "lang_rd_not_fiscally_registered": "Nicht fiskalisch registriert",
+  "lang_efr_claim_unstamped": "Belege ohne Kassenkennung an dieser Kasse registrieren",
+  "lang_efr_claim_unstamped_hint": "Ältere Verkäufe tragen keine Kassenkennung. Bei mehreren Kassen mit eigenem Fiskalregister in einer Filiale nur an genau einer Kasse einschalten.",
+  "lang_efr_not_loaded": "Die Einstellungen dieser Filiale werden noch geladen. Bitte gleich noch einmal versuchen.",
+  "lang_efr_reprint_failed": "Der Nachdruck konnte nicht beim Fiskalregister registriert werden. Er wird automatisch erneut gesendet."
 }
