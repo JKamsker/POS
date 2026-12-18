@@ -250,8 +250,10 @@ PosnicPro.registers = {
                     cash_outData += parseFloat(val.cashout_amount);
                     appendcash_in = val.cashin_amount.toFixed(2);
                     appendcash_out = val.cashout_amount.toFixed(2);
+                    /* The entry's own id names it on delete; the index only for entries written before ids. */
+                    var entryId = String(val.entry_id || '').replace(/[^A-Za-z0-9]/g, '');
                     if (appendcash_in > 0) {
-                        var trow = '<tr class="cashinout-row" data-type="in" data-amount="' + appendcash_in + '" data-index="' + index + '">' +
+                        var trow = '<tr class="cashinout-row" data-type="in" data-amount="' + appendcash_in + '" data-index="' + index + '" data-entry-id="' + entryId + '">' +
                                 '<td><span class="register_cashin_username register_user_fields" id="register_cashin_username">' + data.current_user + '</span></td>' +
                                 '<td><span class="register_price_fields" name="register_cash_in" id="register_cash_in"> ' + currency + '&nbsp;' + appendcash_in + '</span></td>' +
                                 '<td><button type="button" class="btn btn-outline-danger btn-sm delete-cashinout-btn" aria-label="Delete" data-t-aria-label="lang_delete"><i class="feather icon-trash"></i></button></td>' +
@@ -260,7 +262,7 @@ PosnicPro.registers = {
                     }
 
                     if (appendcash_out > 0) {
-                        var trow = '<tr class="cashinout-row" data-type="out" data-amount="' + appendcash_out + '" data-index="' + index + '">' +
+                        var trow = '<tr class="cashinout-row" data-type="out" data-amount="' + appendcash_out + '" data-index="' + index + '" data-entry-id="' + entryId + '">' +
                                 '<td><span class="register_cashout_username register_user_fields" id="register_cashout_username">' + data.current_user + '</span></td>' +
                                 '<td><span class="register_price_outfields" name="register_cash_out" id="register_cash_out"> ' + currency + '&nbsp;' + appendcash_out + '</span></td>' +
                                 '<td><button type="button" class="btn btn-outline-danger btn-sm delete-cashinout-btn" aria-label="Delete" data-t-aria-label="lang_delete"><i class="feather icon-trash"></i></button></td>' +
@@ -739,10 +741,11 @@ PosnicPro.registers = {
                     
                     // Get current number of Cash In/Out entries to determine index
                     var currentIndex = $('.cashinout-row').length;
+                    var savedEntryId = String((response.data && response.data.entry_id) || '').replace(/[^A-Za-z0-9]/g, '');
                     
                     // Add Cash In entry to table if amount > 0
                     if (savedInAmount > 0) {
-                        var trow = '<tr class="cashinout-row" data-type="in" data-amount="' + savedInAmount.toFixed(2) + '" data-index="' + currentIndex + '">' +
+                        var trow = '<tr class="cashinout-row" data-type="in" data-amount="' + savedInAmount.toFixed(2) + '" data-index="' + currentIndex + '" data-entry-id="' + savedEntryId + '">' +
                                 '<td><span class="register_cashin_username register_user_fields">' + currentUser + '</span></td>' +
                                 '<td><span class="register_price_fields"> ' + currency + '&nbsp;' + savedInAmount.toFixed(2) + '</span></td>' +
                                 '<td><button type="button" class="btn btn-outline-danger btn-sm delete-cashinout-btn" aria-label="Delete" data-t-aria-label="lang_delete"><i class="feather icon-trash"></i></button></td>' +
@@ -762,7 +765,7 @@ PosnicPro.registers = {
                     
                     // Add Cash Out entry to table if amount > 0
                     if (savedOutAmount > 0) {
-                        var trow = '<tr class="cashinout-row" data-type="out" data-amount="' + savedOutAmount.toFixed(2) + '" data-index="' + currentIndex + '">' +
+                        var trow = '<tr class="cashinout-row" data-type="out" data-amount="' + savedOutAmount.toFixed(2) + '" data-index="' + currentIndex + '" data-entry-id="' + savedEntryId + '">' +
                                 '<td><span class="register_cashout_username register_user_fields">' + currentUser + '</span></td>' +
                                 '<td><span class="register_price_outfields"> ' + currency + '&nbsp;' + savedOutAmount.toFixed(2) + '</span></td>' +
                                 '<td><button type="button" class="btn btn-outline-danger btn-sm delete-cashinout-btn" aria-label="Delete" data-t-aria-label="lang_delete"><i class="feather icon-trash"></i></button></td>' +
@@ -1285,12 +1288,14 @@ $(document).on('click', '.delete-cashinout-btn', function() {
     var $row = $(this).closest('tr');
     var type = $row.data('type');
     var index = $row.data('index');
+    var entryId = String($row.attr('data-entry-id') || '');
     
     // Set the type text in modal
     $('#cashinout_type_text').text(type === 'in' ? PosnicPro.i18n.t('lang_cash_in_title', 'Cash In') : PosnicPro.i18n.t('lang_cash_out_title', 'Cash Out'));
     
     // Store index and type for confirmation
     $('#confirm_delete_cashinout').data('index', index);
+    $('#confirm_delete_cashinout').data('entry-id', entryId);
     $('#confirm_delete_cashinout').data('type', type);
     
     // Show modal
@@ -1300,6 +1305,7 @@ $(document).on('click', '.delete-cashinout-btn', function() {
 // Confirm delete Cash In/Out - API based
 $('#confirm_delete_cashinout').off('click').on('click', function() {
     var index = $(this).data('index');
+    var entryId = $(this).data('entry-id') || '';
     var type = $(this).data('type');
     
     // Get _id from reg_upd_id (MongoDB document _id)
@@ -1319,6 +1325,7 @@ $('#confirm_delete_cashinout').off('click').on('click', function() {
         url: 'registers/deleteCashInOut',
         data: JSON.stringify({
             register_id: register_id,
+            entry_id: entryId,
             index: index,
             type: type
         })

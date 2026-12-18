@@ -42,7 +42,7 @@ const {
 const receipt = require('./efr-receipt');
 const { COUNTRIES, countryProfile } = require('./efr-countries');
 const journal = require('./efr-fiscal-journal');
-const { installationTag } = require('../utils/installation-tag');
+const { installationTag, adoptUnresolved } = require('../utils/installation-tag');
 const { fiscalWritePipeline } = require('../helpers/sale-business-date');
 
 const { PAYMENT_GROUPS, DEFAULT_PAYMENT_GROUP, DEFAULT_NON_TAXABLE_GROUP } = receipt;
@@ -425,15 +425,37 @@ function saleFilter(saleId) {
  * before is kept for reports (see helpers/sale-business-date.js), so a late
  * registration does not move the sale to another day's tax report.
  */
-async function writeSaleFields(db, saleId, fields) {
+async function writeSaleFields(db, saleId, fields, { keepDirty = false } = {}) {
   const filter = saleFilter(saleId);
-  await db.collection('sales').updateOne(filter, fiscalWritePipeline(fields));
+  let pipeline = fiscalWritePipeline(fields);
+  if (keepDirty) {
+    /* A published result must not wipe a change mark (`efr.dirty`) set since
+       the row was queued - by an edit here or on another till: the sweep
+       still has to take that change up. */
+    pipeline = [
+      { $set: { _efr_dirty: '$efr.dirty' } },
+      ...pipeline,
+      {
+        $set: {
+          efr: {
+            $cond: [
+              { $in: ['$_efr_dirty', ['edit', 'return']] },
+              { $mergeObjects: ['$efr', { dirty: '$_efr_dirty' }] },
+              '$efr',
+            ],
+          },
+        },
+      },
+      { $unset: '_efr_dirty' },
+    ];
+  }
+  await db.collection('sales').updateOne(filter, pipeline);
   const { enqueue } = require('../sync/outbox');
   await enqueue({ collection: 'sales', documentId: filter._id, reason: 'efr' }, db);
 }
 
-function writeSaleEfr(db, saleId, efr) {
-  return writeSaleFields(db, saleId, { efr });
+function writeSaleEfr(db, saleId, efr, options) {
+  return writeSaleFields(db, saleId, { efr }, options);
 }
 
 /* The sale's `efr` for a sale row: its snapshot, plus who prints. */
@@ -453,7 +475,7 @@ async function writeSnapshots(db, scope, rows, settings) {
     if (row.kind === 'sale') {
       // An older registration must not replace the snapshot of a newer (pending) correction.
       if (await journal.isCurrentSaleRow(db, scope, row)) {
-        await writeSaleEfr(db, row.sale_id, saleEfr(row, settings));
+        await writeSaleEfr(db, row.sale_id, saleEfr(row, settings), { keepDirty: true });
       }
     } else if (row.kind === 'return' && row.return_id) {
       await writeSaleFields(db, row.sale_id, {
@@ -487,6 +509,16 @@ async function writeSnapshots(db, scope, rows, settings) {
  * ObjectId's own time, and a sale settled since then (captain payments move
  * updated_date) is caught by updated_date.
  */
+/* Unstamped sales the claiming till may take: not unresolved, no other known till's bill number. */
+async function claimableUnstamped(db, scope, mine) {
+  const filter = { origin_installation: { $in: [null, ''] }, origin_unresolved: { $ne: true } };
+  const others = await foreignCodes(db, scope.branchId, mine);
+  if (others.length) {
+    filter.sales_id = { $not: codePattern(others) };
+  }
+  return filter;
+}
+
 async function sweep(db, scope, settings, branch) {
   if (!settings.enabled_at) {
     return 0;
@@ -502,12 +534,16 @@ async function sweep(db, scope, settings, branch) {
     // Which sales are this till's cannot be told right now: decide nothing.
     return 0;
   }
+  // Sales this till wrote while its code could not be read are stamped now, and so found below.
+  await adoptUnresolved(db, mine).catch((error) => {
+    console.warn('[efr] could not stamp unresolved sales:', error.message);
+  });
   const unstamped = { origin_installation: { $in: [null, ''] } };
   const owner = {
     $or: [
       { origin_installation: mine },
       { ...unstamped, sales_id: new RegExp(`(^|-)${escapeRegex(mine)}(-|$)`, 'i') },
-      ...(claimsUnstamped(settings) ? [{ ...unstamped, origin_unresolved: { $ne: true } }] : []),
+      ...(claimsUnstamped(settings) ? [await claimableUnstamped(db, scope, mine)] : []),
     ],
   };
   const missing = await db
@@ -606,13 +642,17 @@ async function voidDeletedElsewhere(db, scope, prepared, branchIds, mine, since)
   const flush = async () => {
     const ids = page.map((row) => String(row._id));
     page = [];
+    /* Registrations not voided yet, and (DE) orders deleted before they were
+       paid, whose TSE transaction is still open and must be aborted. */
     const standing = await db.collection(journal.COLLECTION).distinct('sale_id', {
       license: scope.license,
       branch_id: scope.branchId,
-      kind: 'sale',
       sale_id: { $in: ids },
-      voided_by: { $exists: false },
       state: { $in: [journal.STATE.PENDING, journal.STATE.REGISTERED] },
+      $or: [
+        { kind: 'sale', voided_by: { $exists: false } },
+        { kind: 'start', used_by: { $exists: false } },
+      ],
     });
     for (const saleId of standing) {
       if (!(await loadSale(db, saleId))) {
@@ -679,7 +719,11 @@ async function retryScope(db, scope) {
   }
   remember(db, scope);
   return serialized(scope, async () => {
-    // Switched off while this waited in the queue: start nothing new.
+    // Switched off (or the shop suspended) while this waited in the queue: start nothing new.
+    if (!mayRecover(db)) {
+      forget(scope);
+      return [];
+    }
     const settings = await readSettings(db, scope);
     if (!settings.enabled) {
       return [];
@@ -718,7 +762,10 @@ async function whenEnabled(context, givenDb, fallback, task) {
   remember(db, scope);
   startBackgroundRecovery(db);
   return serialized(scope, async () => {
-    // Switched off while this waited in the queue: start nothing new.
+    // Switched off (or the shop suspended) while this waited in the queue: start nothing new.
+    if (!mayRecover(db)) {
+      return fallback;
+    }
     const settings = await readSettings(db, scope);
     if (!settings.enabled) {
       return fallback;
@@ -771,6 +818,43 @@ function claimsUnstamped(settings) {
   return Boolean(settings && settings.enabled && settings.claim_unstamped !== false);
 }
 
+/*
+ * The codes of the branch's other tills, as their stamped sales show them.
+ * An unstamped sale whose bill number carries one of them was made by that
+ * till: the claiming till must leave it alone. Read at most every few minutes.
+ */
+const FOREIGN_CODES_TTL_MS = 10 * 60 * 1000;
+const foreignCodeCache = new WeakMap();
+async function foreignCodes(db, branchId, mine) {
+  const key = String(branchId || '');
+  let perDb = foreignCodeCache.get(db);
+  if (!perDb) {
+    perDb = new Map();
+    foreignCodeCache.set(db, perDb);
+  }
+  const cached = perDb.get(key);
+  if (cached && cached.mine === mine && Date.now() - cached.at < FOREIGN_CODES_TTL_MS) {
+    return cached.codes;
+  }
+  const { ObjectId } = require('mongodb');
+  const branchIds = key ? [key] : [];
+  if (key && ObjectId.isValid(key)) {
+    branchIds.push(new ObjectId(key));
+  }
+  const codes = (
+    await db.collection('sales').distinct('origin_installation', {
+      ...(branchIds.length ? { branch_id: { $in: branchIds } } : {}),
+      origin_installation: { $nin: [null, '', mine] },
+    })
+  ).filter((code) => typeof code === 'string' && code.trim());
+  perDb.set(key, { at: Date.now(), mine, codes });
+  return codes;
+}
+
+function codePattern(codes) {
+  return new RegExp(`(^|-)(${codes.map(escapeRegex).join('|')})(-|$)`, 'i');
+}
+
 async function ownerOf(db, sale, settings) {
   const mine = await installationTag(db);
   if (!mine) {
@@ -783,6 +867,11 @@ async function ownerOf(db, sale, settings) {
     return { owner: OWNER.MINE, mine, claim: true };
   }
   if (sale.origin_unresolved || !claimsUnstamped(settings)) {
+    return { owner: OWNER.FOREIGN, mine };
+  }
+  // A bill number of another known till: that till's, even when this one takes unstamped sales.
+  const others = await foreignCodes(db, sale.branch_id, mine);
+  if (others.some((code) => billNumberCarries(sale.sales_id, code))) {
     return { owner: OWNER.FOREIGN, mine };
   }
   return { owner: OWNER.MINE, mine, claim: true };
@@ -890,10 +979,6 @@ async function afterSaleSaved(
   if (printer && outcome && typeof outcome === 'object') {
     outcome.fiscal_printer = true;
   }
-  // Still sending: a sale that never had a registration has certainly not been printed.
-  if (outcome && outcome.error_code === '#SLOW' && !sale.efr) {
-    outcome.first_print = true;
-  }
   return outcome;
 }
 
@@ -936,18 +1021,18 @@ function withinBudget(work, budgetMs, { printer = 0, fallback } = {}) {
 
 function saveTask(saleId, context, givenDb, actor) {
   return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
-    const sale = await loadSale(db, saleId);
-    if (!sale) {
+    const before = await loadSale(db, saleId);
+    if (!before) {
       return null;
     }
     // Decided again inside the queue, and an unstamped sale is claimed before anything is sent.
-    if (!(await ownSale(db, sale, settings))) {
-      return flagForOrigin(db, sale, 'edit');
+    if (!(await ownSale(db, before, settings))) {
+      return flagForOrigin(db, before, 'edit');
     }
     const branch = context.branchSettings || (await loadBranch(db, scope));
-    if (!isCompleted(sale)) {
-      if (countryProfile(settings.country).startTransaction && sale.items?.length) {
-        await journal.queueStart(db, scope, sale, receiptSettings(settings, branch));
+    if (!isCompleted(before)) {
+      if (countryProfile(settings.country).startTransaction && before.items?.length) {
+        await journal.queueStart(db, scope, before, receiptSettings(settings, branch));
         await drainScope(db, scope, settings);
       }
       return null;
@@ -955,6 +1040,11 @@ function saveTask(saleId, context, givenDb, actor) {
     const prepared = receiptSettings(settings, branch);
     // Older finished sales nobody queued (captain payments ...) go in first, so they leave first.
     await sweep(db, scope, settings, branch);
+    // The sweep may have queued or changed this very sale: go on from what is stored now.
+    const sale = await loadSale(db, saleId);
+    if (!sale || !isCompleted(sale)) {
+      return null;
+    }
     /* Until the journal holds this version, the sale says so: a failure in
        between (a correction whose replacement could not be written ...) is
        then found and finished by the sweep instead of being lost. */
@@ -975,13 +1065,7 @@ function saveTask(saleId, context, givenDb, actor) {
     // Pending (or the standing registration) on the sale before the EFR is asked.
     await writeSaleEfr(db, sale._id, saleEfr(row, settings));
     const touched = await drainScope(db, scope, settings);
-    const outcome = snapshotOf(row, touched).snapshot;
-    /* A registration this save made has not been printed yet; an unchanged
-       one has, so its next print is a duplicate (FR, SE). Not stored. */
-    if (!(sale.efr && sale.efr.journal_id === row._id)) {
-      outcome.first_print = true;
-    }
-    return outcome;
+    return snapshotOf(row, touched).snapshot;
   });
 }
 
@@ -1099,6 +1183,46 @@ async function afterSalesDeleted(
 }
 
 /**
+ * Lines of a sale are about to be returned. A sale that never reached the
+ * journal (saved by a path without the hook, not swept yet) is queued now,
+ * as it is before the return changes it: the return then references the
+ * receipt the customer holds. Nothing is sent here; afterSaleReturned sends
+ * both in order.
+ */
+async function beforeSaleReturned(
+  saleId,
+  context = {},
+  { db: givenDb, budgetMs = HOOK_BUDGET_MS } = {}
+) {
+  if (!saleId) {
+    return null;
+  }
+  const work = whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
+    const sale = await loadSale(db, saleId);
+    if (!sale || !isCompleted(sale) || (await journal.activeRegistration(db, scope, sale._id))) {
+      return null;
+    }
+    if (!(await ownSale(db, sale, settings))) {
+      return null;
+    }
+    const prepared = receiptSettings(settings, await loadBranch(db, scope));
+    try {
+      await ensureLoggedIn(db, scope, prepared, saleActor(sale));
+      const row = await journal.queueSale(db, scope, sale, prepared, { actor: saleActor(sale) });
+      await writeSaleEfr(db, sale._id, saleEfr(row, settings));
+      return row;
+    } catch (error) {
+      if (!error.efrConversion) {
+        throw error;
+      }
+      await markUnconvertible(db, sale, error);
+      return null;
+    }
+  });
+  return withinBudget(work, budgetMs, { fallback: null });
+}
+
+/**
  * Lines of a sale were returned (Posnic's refund screen). Every return the
  * sale carries is queued once; one that is already queued is left alone.
  *
@@ -1153,68 +1277,106 @@ const EVENT_KINDS = ['opening', 'cash_in', 'cash_out', 'z', 'x', 'login', 'logou
  *
  * @param {object} event { type: opening|cash_in|cash_out|z|x|login|logout|null,
  *                         amount, description, reason, actor: { id, name },
- *                         reverses: journal id of the pay-in/out this undoes }
+ *                         reference: what a pay-in/out belongs to outside the
+ *                           journal (a cash entry), to find it again later,
+ *                         reverses / reversesReference: the journal id, or the
+ *                           reference, of the pay-in/out this undoes }
  * @returns the journal outcome { status, fn, message ... } or null when off
  */
+const SWITCHED_OFF = Symbol('efr-off');
+
 async function recordEvent(context, event = {}, { db: givenDb, budgetMs = HOOK_BUDGET_MS } = {}) {
   if (!EVENT_KINDS.includes(event.type)) {
     throw Object.assign(new Error('Unknown EFR event'), { status: 400 });
   }
-  const work = whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
-    const prepared = receiptSettings(settings, await loadBranch(db, scope));
-    const actor = event.actor || {};
-    let reversed = null;
-    if (event.reverses) {
-      /* Only a movement that went to the fiscal register is reversed there:
-         one recorded while the EFR was off, or refused by it, never was. */
-      reversed = await journal.findRow(db, scope, event.reverses);
-      if (
-        !reversed ||
-        reversed.kind !== 'cash' ||
-        ![journal.STATE.PENDING, journal.STATE.REGISTERED].includes(reversed.state)
-      ) {
-        return null;
-      }
+  const work = whenEnabled(context, givenDb, SWITCHED_OFF, async ({ db, scope, settings }) => {
+    const row = await queueFiscalEvent(db, scope, settings, event);
+    if (!row) {
+      return null;
     }
-    if (event.type !== 'login' && event.type !== 'logout') {
-      await ensureLoggedIn(db, scope, prepared, actor);
-    }
-    let body;
-    let kind = 'event';
-    if (event.type === 'opening' || event.type === 'cash_in' || event.type === 'cash_out') {
-      const amount = Math.abs(Number(event.amount) || 0);
-      if (!amount && event.type !== 'opening') {
-        return null;
-      }
-      body = receipt.buildCashTransaction(
-        {
-          kind: event.type === 'opening' ? 'opening' : 'pay',
-          amount: event.type === 'cash_out' ? -amount : amount,
-          description: event.description,
-          reason: cashReason(settings.country, event.type, event.reason),
-          actor,
-        },
-        prepared
-      );
-      kind = 'cash';
-    } else if (event.type === 'z' || event.type === 'x') {
-      body = receipt.buildReportTransaction(event.type.toUpperCase(), actor, prepared);
-    } else if (event.type === 'null') {
-      body = receipt.buildNullReceipt(actor, prepared);
-    } else {
-      body = receipt.buildOperatorEvent(event.type, actor, prepared);
-    }
-    const row = await journal.queueEvent(db, scope, {
-      kind,
-      label: event.type,
-      body,
-      settings: prepared,
-      dependsOn: reversed ? reversed._id : null,
-    });
     const touched = await drainScope(db, scope, settings);
     return snapshotOf(row, touched).snapshot;
-  });
+  }).then((result) =>
+    result === SWITCHED_OFF ? reverseWhileOff(context, event, givenDb) : result
+  );
   return withinBudget(work, budgetMs);
+}
+
+/*
+ * The EFR was switched off after a pay-in/out went to it, and the entry is now
+ * deleted. The reversal still belongs on that register: it is queued, and
+ * sent once the EFR is switched on again. Anything else is not recorded.
+ */
+async function reverseWhileOff(context, event, givenDb) {
+  const scope = scopeOf(context);
+  if (!scope || !(event.reverses || event.reversesReference)) {
+    return null;
+  }
+  const db = givenDb || (await require('../models/base.model').getDb());
+  return serialized(scope, async () => {
+    const settings = await readSettings(db, scope);
+    if (settings.enabled) {
+      // Switched on meanwhile: the timer's drain sends it.
+      remember(db, scope);
+    }
+    const row = await queueFiscalEvent(db, scope, settings, event);
+    return row ? journal.saleSnapshot(row) : null;
+  });
+}
+
+/* The journal row of a fiscal event, or null when there is nothing to record. */
+async function queueFiscalEvent(db, scope, settings, event) {
+  const prepared = receiptSettings(settings, await loadBranch(db, scope));
+  const actor = event.actor || {};
+  let reversed = null;
+  if (event.reverses || event.reversesReference) {
+    /* Only a movement that went to the fiscal register is reversed there:
+       one recorded while the EFR was off, or refused by it, never was. */
+    reversed = await journal.findRow(db, scope, event.reverses, event.reversesReference);
+    if (
+      !reversed ||
+      reversed.kind !== 'cash' ||
+      ![journal.STATE.PENDING, journal.STATE.REGISTERED].includes(reversed.state)
+    ) {
+      return null;
+    }
+  }
+  let body;
+  let kind = 'event';
+  if (event.type === 'opening' || event.type === 'cash_in' || event.type === 'cash_out') {
+    const amount = Math.abs(Number(event.amount) || 0);
+    if (!amount && event.type !== 'opening') {
+      return null;
+    }
+    body = receipt.buildCashTransaction(
+      {
+        kind: event.type === 'opening' ? 'opening' : 'pay',
+        amount: event.type === 'cash_out' ? -amount : amount,
+        description: event.description,
+        reason: cashReason(settings.country, event.type, event.reason),
+        actor,
+      },
+      prepared
+    );
+    kind = 'cash';
+  } else if (event.type === 'z' || event.type === 'x') {
+    body = receipt.buildReportTransaction(event.type.toUpperCase(), actor, prepared);
+  } else if (event.type === 'null') {
+    body = receipt.buildNullReceipt(actor, prepared);
+  } else {
+    body = receipt.buildOperatorEvent(event.type, actor, prepared);
+  }
+  if (event.type !== 'login' && event.type !== 'logout') {
+    await ensureLoggedIn(db, scope, prepared, actor);
+  }
+  return journal.queueEvent(db, scope, {
+    kind,
+    label: event.type,
+    body,
+    settings: prepared,
+    dependsOn: reversed ? reversed._id : null,
+    reference: event.reference || '',
+  });
 }
 
 /*
@@ -1244,9 +1406,11 @@ function cashReason(country, type, given = '') {
 }
 
 /**
- * A receipt is printed again. Registered as a duplicate where the law asks
- * for it (FR, SE); elsewhere nothing to do. A second print of the same sale
- * within a few seconds is the same duplicate.
+ * A receipt of a sale was printed. Where the law registers duplicates (FR,
+ * SE) the first print of each registration is its original receipt and every
+ * later one a registered duplicate; the server decides which (see
+ * journal.queueReprint). Elsewhere nothing to do. A second print of the same
+ * sale within a few seconds is the same duplicate.
  */
 async function reprint(
   saleId,
@@ -1262,17 +1426,21 @@ async function reprint(
     if (hasActor(actor)) {
       await ensureLoggedIn(db, scope, prepared, actor);
     }
-    const row = await journal.queueReprint(db, scope, saleId, {
+    const queued = await journal.queueReprint(db, scope, saleId, {
       actor,
       reason,
       settings: prepared,
       requestId,
     });
-    if (!row) {
+    if (!queued) {
       return null;
     }
+    if (queued.first) {
+      // The registration's own receipt: printed for the first time, no duplicate.
+      return { ...journal.saleSnapshot(queued.first), first_print: true };
+    }
     const touched = await drainScope(db, scope, settings);
-    return snapshotOf(row, touched).snapshot;
+    return snapshotOf(queued.row, touched).snapshot;
   });
   return withinBudget(work, budgetMs);
 }
@@ -1416,6 +1584,7 @@ module.exports = {
   afterSalesDeleted,
   startBackgroundRecovery,
   reconcileRecovery,
+  beforeSaleReturned,
   afterSaleReturned,
   recordEvent,
   reprint,

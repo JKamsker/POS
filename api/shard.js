@@ -170,6 +170,21 @@ function loadRegistryFromFile() {
   for (const [k, v] of next) byHost.set(k, v);
   lastLoad = Date.now();
   console.log(`[shard] serving ${next.size} hostname(s) from ${REGISTRY_FILE}`);
+  recoverEfr();
+}
+
+/*
+ * Fiscal receipts (EFR) waiting in a served shop are resent; suspended or
+ * removed shops send nothing. Run after every registry load, whatever
+ * triggered it (the timer, or a request for a host not known yet).
+ */
+let efrRecoveryOn = false;
+function recoverEfr() {
+  if (!efrRecoveryOn) {
+    return;
+  }
+  const active = [...new Set([...byHost.values()].filter((t) => !t.suspended).map((t) => t.db))];
+  require('./src/services/efr-fiscalization').reconcileRecovery(active);
 }
 
 /* Every name a shop answers to, from data rather than concatenation. The
@@ -184,7 +199,15 @@ async function loadRegistry() {
     .db(CONTROL_DB)
     .collection('tenants')
     .find(query)
-    .project({ subdomain: 1, tenantDb: 1, secrets: 1, suspended: 1, suspendedReason: 1, webDomain: 1, hosts: 1 })
+    .project({
+      subdomain: 1,
+      tenantDb: 1,
+      secrets: 1,
+      suspended: 1,
+      suspendedReason: 1,
+      webDomain: 1,
+      hosts: 1,
+    })
     .toArray();
 
   const key = masterKey();
@@ -235,6 +258,7 @@ async function loadRegistry() {
     `[shard] serving ${next.size} hostname(s) across ${tenants.length} shop(s)` +
       (SHARD_INSTANCE ? ` on ${SHARD_INSTANCE}` : '')
   );
+  recoverEfr();
 }
 
 /** The shop a request belongs to, or null. */
@@ -284,17 +308,16 @@ async function main() {
   }
 
   await loadRegistry();
-  const releaseExtensions = await require('./src/services/extension-shard-runtime').start({ tenants: byHost.values() });
+  const releaseExtensions = await require('./src/services/extension-shard-runtime').start({
+    tenants: byHost.values(),
+  });
   app.locals.releaseExtensionRuntime = releaseExtensions;
   require('./src/services/ask-posnic-runner.service').start({ tenants: () => byHost.values() });
-  // Fiscal receipts (EFR) waiting in a served shop are resent; suspended or removed shops send nothing.
-  const recoverEfr = () => {
-    const active = [...new Set([...byHost.values()].filter((t) => !t.suspended).map((t) => t.db))];
-    require('./src/services/efr-fiscalization').reconcileRecovery(active);
-  };
+  // From here every registry load also reconciles the EFR retries (see recoverEfr).
+  efrRecoveryOn = true;
   recoverEfr();
   setInterval(() => {
-    loadRegistry().then(recoverEfr).catch((e) => console.error('[shard] refresh failed:', e.message));
+    loadRegistry().catch((e) => console.error('[shard] refresh failed:', e.message));
   }, RELOAD_MS).unref();
 
   const server = http.createServer((req, res) => {
@@ -342,9 +365,15 @@ async function main() {
   });
 
   server.listen(PORT, HOST, () => {
-    server.once('close', require('./src/services/catalogue-sharing').start({ tenants: () => byHost.values() }));
+    server.once(
+      'close',
+      require('./src/services/catalogue-sharing').start({ tenants: () => byHost.values() })
+    );
     if (releaseExtensions) server.once('close', releaseExtensions);
-    server.once('close', require('./src/services/price-schedule-worker').start({ tenants: () => byHost.values() }));
+    server.once(
+      'close',
+      require('./src/services/price-schedule-worker').start({ tenants: () => byHost.values() })
+    );
     const stopNotifications =
       require('./src/services/business-notification-worker').startNotifications({
         tenants: () => [...byHost.values()],

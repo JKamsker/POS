@@ -375,6 +375,7 @@ describe('RegisterRepository', () => {
       const r = await repo.registeraddInsert({ register_Id: FAKE_ID, opening_float: '100' });
       expect(r.status).toBe(true);
       expect(r.message).toBe(SUCCESS_MESSAGES.REGISTER_OPENED);
+      expect(r.resumed).toBeUndefined();
       expect(col.insertOne).toHaveBeenCalled();
     });
     test('updates existing opened register', async () => {
@@ -454,21 +455,45 @@ describe('RegisterRepository', () => {
   });
 
   describe('deleteCashInOut', () => {
-    test('unsets the entry, pulls the gap and returns the entry it removed', async () => {
+    test('removes an entry by its id in one write and returns the entry it removed', async () => {
+      col.findOneAndUpdate = jest.fn().mockResolvedValue({
+        cashInOutDetail: [
+          { entry_id: 'e-1', cashin_amount: 10 },
+          { entry_id: 'e-2', cashin_amount: 50, efr_in: 'j-1' },
+        ],
+      });
+      modelMock.getCollection = jest.fn().mockResolvedValue(col);
+      const r = await repo.deleteCashInOut({ register_id: FAKE_ID, entry_id: 'e-2', index: 0 });
+      expect(r.status).toBe(true);
+      expect(r.message).toBe(SUCCESS_MESSAGES.REGISTER_CASH_ENTRY_DELETED);
+      expect(r.removed).toEqual({ entry_id: 'e-2', cashin_amount: 50, efr_in: 'j-1' });
+      expect(col.findOneAndUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ 'cashInOutDetail.entry_id': 'e-2' }),
+        { $pull: { cashInOutDetail: { entry_id: 'e-2' } } },
+        expect.objectContaining({ returnDocument: 'before' })
+      );
+      expect(col.updateOne).not.toHaveBeenCalled();
+    });
+    test('an entry without an id is removed by its index in one write', async () => {
       col.findOneAndUpdate = jest
         .fn()
         .mockResolvedValue({ cashInOutDetail: [{ cashin_amount: 50, efr_in: 'j-1' }] });
       modelMock.getCollection = jest.fn().mockResolvedValue(col);
       const r = await repo.deleteCashInOut({ register_id: FAKE_ID, index: 0 });
       expect(r.status).toBe(true);
-      expect(r.message).toBe(SUCCESS_MESSAGES.REGISTER_CASH_ENTRY_DELETED);
       expect(r.removed).toEqual({ cashin_amount: 50, efr_in: 'j-1' });
-      expect(col.findOneAndUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({ 'cashInOutDetail.0': { $exists: true, $ne: null } }),
-        { $unset: { 'cashInOutDetail.0': 1 } },
-        expect.objectContaining({ returnDocument: 'before' })
+      const [filter, change, options] = col.findOneAndUpdate.mock.calls[0];
+      expect(filter).toEqual(
+        expect.objectContaining({ 'cashInOutDetail.0': { $exists: true, $ne: null } })
       );
-      expect(col.updateOne).toHaveBeenCalledTimes(1);
+      // An update pipeline: everything before the index, then everything after it.
+      expect(Array.isArray(change)).toBe(true);
+      expect(change[0].$set.cashInOutDetail.$concatArrays).toEqual([
+        { $slice: ['$cashInOutDetail', 0] },
+        { $slice: ['$cashInOutDetail', 1, { $max: [1, { $size: '$cashInOutDetail' }] }] },
+      ]);
+      expect(options).toEqual(expect.objectContaining({ returnDocument: 'before' }));
+      expect(col.updateOne).not.toHaveBeenCalled();
     });
     test('an entry another request already removed is not removed again', async () => {
       col.findOneAndUpdate = jest.fn().mockResolvedValue(null);
@@ -987,6 +1012,7 @@ describe('RegisterRepository', () => {
       });
       expect(resumed.status).toBe(true);
       expect(resumed.data).toBe(FAKE_ID);
+      expect(resumed.resumed).toBe(true);
       expect(session.opening_float).toBe(200);
       expect((await repo.validateSessionOwner(FAKE_ID, FAKE_USER, 'device-B')).status).toBe(true);
       expect((await repo.validateSessionOwner(FAKE_ID, FAKE_USER, 'device-A')).status).toBe(false);

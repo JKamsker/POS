@@ -27,6 +27,11 @@ function registerEfr(scope, req, event) {
 /* The controller and its model are shared by all requests, so the branch is
    kept on the request itself (setRequestContext) rather than read back from
    the model after awaits that let another request change it. */
+/* A cash entry's direction as the fiscal journal knows it (see recordEvent). */
+function cashReference(registerId, entryId, direction) {
+  return registerId && entryId ? `${registerId}:${entryId}:${direction}` : '';
+}
+
 function efrScopeOf(req) {
   return req.efrScope || {};
 }
@@ -304,11 +309,14 @@ class RegistersController extends BaseController {
           entity_id: result.data,
           device_id: req.body.lock_device_id,
         });
-        await registerEfr(efrScope, req, {
-          type: 'opening',
-          amount: req.body.opening_float,
-          description: 'Opening balance',
-        });
+        // Only a session opened now has an opening; resuming an open one has none.
+        if (!result.resumed) {
+          await registerEfr(efrScope, req, {
+            type: 'opening',
+            amount: req.body.opening_float,
+            description: 'Opening balance',
+          });
+        }
         return this.success(res, result.data, result.message);
       } else {
         return this.error(res, result.message, result.statusCode || 404, result.data);
@@ -370,11 +378,13 @@ class RegistersController extends BaseController {
           });
         }
         const fiscal = {};
+        const entryId = result.data?.entry_id;
         if (inAmt > 0) {
           fiscal.efr_in = await registerEfr(efrScope, req, {
             type: 'cash_in',
             amount: inAmt,
             description: (req.body.in_description || '').trim(),
+            reference: cashReference(req.body.cash_register_id, entryId, 'in'),
           });
         }
         if (outAmt > 0) {
@@ -382,6 +392,7 @@ class RegistersController extends BaseController {
             type: 'cash_out',
             amount: outAmt,
             description: (req.body.out_description || '').trim(),
+            reference: cashReference(req.body.cash_register_id, entryId, 'out'),
           });
         }
         await this.noteFiscalMovement(req.body.cash_register_id, result.data?.entry_id, fiscal);
@@ -433,25 +444,30 @@ class RegistersController extends BaseController {
       if (result.status === true) {
         /* The entry the delete actually removed. A direction that went to the
            fiscal register as a pay-in/out is reversed there; one recorded
-           while the EFR was off (no reference) is not. */
+           while the EFR was off is not. The journal row is found by the id
+           noted on the entry, or else by the entry's own reference (the
+           note can be missing when the EFR answered late). */
         const entry = result.removed;
         if (entry) {
           const cashIn = parseFloat(entry.cashin_amount) || 0;
           const cashOut = parseFloat(entry.cashout_amount) || 0;
-          if (cashIn > 0 && entry.efr_in) {
+          const registerId = req.body.register_id || req.body.cash_register_id;
+          if (cashIn > 0 && (entry.efr_in || entry.entry_id)) {
             await registerEfr(efrScope, req, {
               type: 'cash_out',
               amount: cashIn,
               description: 'Cash in deleted',
-              reverses: entry.efr_in,
+              reverses: entry.efr_in || '',
+              reversesReference: cashReference(registerId, entry.entry_id, 'in'),
             });
           }
-          if (cashOut > 0 && entry.efr_out) {
+          if (cashOut > 0 && (entry.efr_out || entry.entry_id)) {
             await registerEfr(efrScope, req, {
               type: 'cash_in',
               amount: cashOut,
               description: 'Cash out deleted',
-              reverses: entry.efr_out,
+              reverses: entry.efr_out || '',
+              reversesReference: cashReference(registerId, entry.entry_id, 'out'),
             });
           }
         }

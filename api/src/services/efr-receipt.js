@@ -875,7 +875,13 @@ function buildVoidTransaction(
  * @param {object} entry    one items_return[].returnArray of that sale
  * @param {object} reference { fn, tn, date, tl, tt } of the original
  */
-function buildReturnTransaction(sale, entry, reference, settings = {}, { now = new Date() } = {}) {
+function buildReturnTransaction(
+  sale,
+  entry,
+  reference,
+  settings = {},
+  { now = new Date(), actor = null } = {}
+) {
   const digits = digitsOf(settings);
   const profile = countryProfile(settings.country);
   const lines = (Array.isArray(entry?.returnValue) ? entry.returnValue : []).filter(
@@ -927,7 +933,9 @@ function buildReturnTransaction(sale, entry, reference, settings = {}, { now = n
     payA.push({ _: 'Pay', Dsc: 'Rounding', PayG: 'rounding', Amt: money(roundOffMinor, digits) });
   }
 
-  const esr = header(settings, saleActor(sale), { now });
+  // Who made the return (its refund entry), else whoever last changed the sale.
+  const operator = actor && (actor.id || actor.name) ? actor : saleActor(sale);
+  const esr = header(settings, operator, { now });
   esr.T = money(totalMinor, digits);
   referenceFields(esr, reference, null);
   const why = clean(profile.returnReason || entry.reason || 'Return', 120);

@@ -886,6 +886,11 @@ saleSchema.pre('save', async function () {
       this.origin_installation = tag;
     } else {
       this.origin_unresolved = true;
+      // This installation stamps it later (installation-tag.adoptUnresolved).
+      await require('../utils/installation-tag').noteUnresolved(
+        this.constructor.db && this.constructor.db.db,
+        this._id
+      );
     }
   }
 });
@@ -2477,6 +2482,11 @@ Sale.kioskOrderModel = async function (data) {
       // Unresolved, not unstamped: see origin_unresolved in the schema.
       delete saleCollectionData.origin_installation;
       saleCollectionData.origin_unresolved = true;
+      saleCollectionData._id = saleCollectionData._id || new mongoose.Types.ObjectId();
+      await require('../utils/installation-tag').noteUnresolved(
+        currentConnection(mongoose.connection).db,
+        saleCollectionData._id
+      );
     }
     const insertOneResult = await saleCollection.insertOne(saleCollectionData);
 

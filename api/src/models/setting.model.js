@@ -4745,7 +4745,10 @@ class SettingModel extends BaseModel {
         };
       }
 
-      if (restoreDocs.some((doc) => doc.body_discarded === true)) {
+      /* A copy that is only a sync marker cannot be restored. One left by an
+         earlier restore of the same selection (restored_at) is already
+         done: a retry after a partial failure skips it. */
+      if (restoreDocs.some((doc) => doc.body_discarded === true && !doc.restored_at)) {
         return {
           status: false,
           data: null,
@@ -4767,12 +4770,17 @@ class SettingModel extends BaseModel {
       for (const doc of restoreDocs) {
         const collectionName = doc.document_name;
         if (!collectionName) continue;
+        if (doc.body_discarded === true && doc.restored_at) {
+          restoredCount++;
+          continue;
+        }
 
         try {
           const targetCollection = await this.getCollection(collectionName);
           const backupData = { ...doc };
           delete backupData.document_name;
           delete backupData.document_backup_date;
+          delete backupData.restored_to;
 
           // Check if document with this _id already exists
           const existingDoc = await targetCollection.findOne({ _id: backupData._id });
@@ -4781,11 +4789,21 @@ class SettingModel extends BaseModel {
             // Document exists, replace it
             await targetCollection.replaceOne({ _id: backupData._id }, backupData);
           } else {
-            // Document doesn't exist, insert it
-            // Remove _id to let MongoDB generate a new one to avoid conflicts
+            // Document doesn't exist, insert it under a new _id to avoid conflicts
             const insertData = { ...backupData };
             delete insertData._id;
-            let tombstone = false;
+            let tombstone = collectionName === 'sales';
+            /* The new _id is noted on the backup before the insert: a retry
+               after a stop between the insert and the backup's cleanup finds
+               the restored copy instead of inserting a second one. */
+            if (
+              doc.restored_to &&
+              (await targetCollection.findOne({ _id: doc.restored_to }, { projection: { _id: 1 } }))
+            ) {
+              (tombstone ? tombstones : restoredIds).push(doc._id);
+              restoredCount++;
+              continue;
+            }
             if (collectionName === 'sales') {
               /* Its fiscal registration is voided with the deletion. Restored,
                  it is a new receipt for this installation's fiscal register,
@@ -4801,9 +4819,15 @@ class SettingModel extends BaseModel {
                 throw new Error('This till could not read its own installation code. Try again.');
               }
               insertData.origin_installation = tag;
-              tombstone = true;
             }
 
+            insertData._id = doc.restored_to || new ObjectId();
+            if (!doc.restored_to) {
+              await collection.updateOne(
+                { _id: doc._id },
+                { $set: { restored_to: insertData._id } }
+              );
+            }
             await targetCollection.insertOne(insertData);
             (tombstone ? tombstones : restoredIds).push(doc._id);
             restoredCount++;
@@ -4841,6 +4865,7 @@ class SettingModel extends BaseModel {
                 'branch_name',
                 'license',
                 'origin_installation',
+                'restored_to',
               ].map((key) => [key, 1])
             ),
           },

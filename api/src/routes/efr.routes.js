@@ -232,7 +232,12 @@ router.post('/reprint/:saleId', async (req, res) => {
         budgetMs: ROUTE_BUDGET_MS,
       }
     );
-    return ok(res, outcome);
+    /* Accepted: nothing to register, the original print, or a duplicate the
+       journal holds (sent or still waiting). Only a call that ran out of time
+       before the journal held it (#SLOW without journal_id) is not: the till
+       keeps the request and resends it under the same id. */
+    const accepted = !outcome || outcome.first_print === true || Boolean(outcome.journal_id);
+    return res.json({ type: 'success', message: 'success', data: outcome, accepted });
   } catch (error) {
     console.error('[efr] reprint failed:', error);
     return fail(res, 'Could not register the reprint with the EFR', 500);

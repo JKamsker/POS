@@ -14706,6 +14706,11 @@ class SalesRepository {
       } else {
         // Unresolved, not unstamped: see origin_unresolved in models/sale.model.js.
         document.origin_unresolved = true;
+        document._id = document._id || new mongoose.Types.ObjectId();
+        await require('../utils/installation-tag').noteUnresolved(
+          await BaseModel.getDb(),
+          document._id
+        );
       }
     }
     if (document.license && branchId) {

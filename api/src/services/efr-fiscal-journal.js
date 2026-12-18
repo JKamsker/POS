@@ -91,16 +91,40 @@ async function ensureIndexes(db) {
 /* The registration currently standing for a sale: the newest sale row that
    has not been voided and was not refused. */
 async function activeRegistration(db, scope, saleId) {
-  return collection(db).findOne(
-    {
-      ...scopeFilter(scope),
-      sale_id: String(saleId),
-      kind: 'sale',
-      voided_by: { $exists: false },
-      state: { $in: [STATE.PENDING, STATE.REGISTERED] },
-    },
-    { sort: { order: -1 } }
-  );
+  const rows = await collection(db)
+    .find(
+      {
+        ...scopeFilter(scope),
+        sale_id: String(saleId),
+        kind: 'sale',
+        state: { $in: [STATE.PENDING, STATE.REGISTERED] },
+      },
+      { sort: { order: -1 } }
+    )
+    .toArray();
+  for (const row of rows) {
+    if (!row.voided_by) {
+      return row;
+    }
+    /* A void that was refused or dropped does not cancel anything. Its
+       pointer is normally cleared with it; a stop in between leaves it
+       behind, and it is repaired here. A void that is waiting or was
+       accepted keeps the registration cancelled. */
+    const voided = await collection(db).findOne(
+      { _id: row.voided_by },
+      { projection: { state: 1 } }
+    );
+    if (voided && (voided.state === STATE.PENDING || voided.state === STATE.REGISTERED)) {
+      continue;
+    }
+    await collection(db).updateOne(
+      { _id: row._id, voided_by: row.voided_by },
+      { $unset: { voided_by: '' } }
+    );
+    const { voided_by: _gone, ...standing } = row;
+    return standing;
+  }
+  return null;
 }
 
 /*
@@ -310,6 +334,10 @@ async function finishCorrection(db, scope, voided, row) {
     await dropVoid(db, voided);
     return (await collection(db).findOne({ _id: original._id })) || original;
   }
+  if (original && original.voided_by !== voided._id) {
+    // The stop came before the original was marked: it is cancelled by this void.
+    await collection(db).updateOne({ _id: original._id }, { $set: { voided_by: voided._id } });
+  }
   let inserted;
   try {
     inserted = await insertSaleRow(db, scope, {
@@ -329,7 +357,10 @@ async function finishCorrection(db, scope, voided, row) {
 }
 
 async function insertSaleRow(db, scope, row) {
-  const start = row.needs_start ? await openStart(db, scope, row.sale_id) : null;
+  let start = row.needs_start ? await openStart(db, scope, row.sale_id) : null;
+  if (row.needs_start && !start && (await releaseFailedAborts(db, scope, row.sale_id))) {
+    start = await openStart(db, scope, row.sale_id);
+  }
   if (start) {
     row.start_id = start._id;
   }
@@ -338,6 +369,31 @@ async function insertSaleRow(db, scope, row) {
     await reserveStart(db, start, inserted._id);
   }
   return inserted;
+}
+
+/*
+ * DE: the order is being paid, so a deletion that held an abort for it did
+ * not happen (its hook may have timed out before it could say so). The abort
+ * is dropped and the order's own start is free for the paying receipt.
+ */
+async function releaseFailedAborts(db, scope, saleId) {
+  if (!(await saleExists(db, saleId))) {
+    return false;
+  }
+  const held = await collection(db)
+    .find({
+      ...scopeFilter(scope),
+      sale_id: String(saleId),
+      kind: 'event',
+      label: 'abort',
+      state: STATE.PENDING,
+      'held.reason': 'deletion',
+    })
+    .toArray();
+  for (const row of held) {
+    await dropVoid(db, row);
+  }
+  return held.length > 0;
 }
 
 /*
@@ -464,6 +520,25 @@ async function queueAbort(db, scope, saleId, settings, actor, hold = false) {
  * Queue the return of some lines of a registered sale. `entry` is the
  * items_return[].returnArray Posnic stored; `sale` the original document.
  */
+/* Who made this return: its return_refund_transactions entry, else the sale's last editor. */
+function returnActor(sale, entry) {
+  const ids = [entry.returnId, entry.returnObjId].filter(Boolean).map(String);
+  const done = (
+    Array.isArray(sale.return_refund_transactions) ? sale.return_refund_transactions : []
+  ).find(
+    (row) =>
+      (row && ids.includes(String(row.return_id || ''))) ||
+      ids.includes(String(row?.return_obj_id || ''))
+  );
+  if (done && (done.created_by || done.created_by_name)) {
+    const id = done.created_by ? String(done.created_by) : '';
+    const name =
+      done.created_by_name && done.created_by_name !== 'System' ? done.created_by_name : '';
+    return { id, name };
+  }
+  return null;
+}
+
 async function queueReturn(db, scope, sale, entry, settings) {
   const current = await activeRegistration(db, scope, sale._id);
   if (!current) {
@@ -501,6 +576,7 @@ async function queueReturn(db, scope, sale, entry, settings) {
       },
       entry,
       settings,
+      actor: returnActor(sale, entry),
     },
     needs_start: needsStart(settings, 'return'),
   });
@@ -527,51 +603,93 @@ async function queueAbortOf(db, scope, row, body) {
   });
 }
 
-/** Queue a registered duplicate of a sale's receipt. */
+/**
+ * A receipt of a sale was printed (the till calls this only for an accepted
+ * print). The first print of a registration is its original receipt, not a
+ * duplicate: the registration remembers it was printed (`first_printed_at`),
+ * whoever printed it and however often the answer got lost. Every later
+ * print is a registered duplicate (FR, SE).
+ *
+ * `requestId` is the till's own id for this print; a resend with the same id
+ * (the answer was lost) resolves to what the first call decided.
+ *
+ * @returns {Promise<null|{first: object}|{row: object}>} null: nothing to
+ *   register; first: the original print of that registration; row: the
+ *   duplicate's journal row
+ */
 async function queueReprint(
   db,
   scope,
   saleId,
   { actor, reason = 'Reprint', settings = {}, requestId = '' } = {}
 ) {
-  // The till resends a duplicate it got no answer for under the same id: one row.
-  if (requestId) {
+  const sale = String(saleId);
+  const request = String(requestId || '');
+  if (request) {
     const sameRequest = await collection(db).findOne({
       ...scopeFilter(scope),
       kind: 'reprint',
-      request_id: String(requestId),
+      sale_id: sale,
+      $or: [{ request_id: request }, { request_aliases: request }],
     });
     if (sameRequest) {
-      return sameRequest;
+      return { row: sameRequest };
+    }
+    const sameFirst = await collection(db).findOne({
+      ...scopeFilter(scope),
+      kind: 'sale',
+      sale_id: sale,
+      first_print_request: request,
+    });
+    if (sameFirst) {
+      return { first: sameFirst };
     }
   }
-  const current = await activeRegistration(db, scope, saleId);
+  const current = await activeRegistration(db, scope, sale);
   if (!current) {
     return null;
+  }
+  // Also while it is still being sent: the till prints its receipt at once.
+  if (!current.first_printed_at) {
+    const claimed = await collection(db).updateOne(
+      { _id: current._id, first_printed_at: { $exists: false } },
+      { $set: { first_printed_at: new Date(), first_print_request: request } }
+    );
+    if (claimed.modifiedCount) {
+      return { first: current };
+    }
   }
   // A double click or a second print of the same receipt is one duplicate, not two.
   const recentCopy = await collection(db).findOne(
     {
       ...scopeFilter(scope),
       kind: 'reprint',
-      sale_id: String(saleId),
+      sale_id: sale,
       created_at: { $gte: new Date(Date.now() - REPRINT_DEDUPE_MS) },
     },
     { sort: { order: -1 } }
   );
   if (recentCopy) {
-    return recentCopy;
+    if (request) {
+      // Remembered, so a resend of this request later finds the same duplicate.
+      await collection(db).updateOne(
+        { _id: recentCopy._id },
+        { $addToSet: { request_aliases: request } }
+      );
+    }
+    return { row: recentCopy };
   }
-  return insertRow(db, scope, {
+  const row = await insertRow(db, scope, {
     settings,
     kind: 'reprint',
-    sale_id: String(saleId),
+    sale_id: sale,
     sale_number: current.sale_number,
     depends_on: current._id,
     reason,
     actor: actor || null,
-    ...(requestId ? { request_id: String(requestId) } : {}),
+    ...(request ? { request_id: request } : {}),
   });
+  return { row };
 }
 
 /**
@@ -579,7 +697,11 @@ async function queueReprint(
  * `dependsOn`: the journal row this one reverses (a deleted pay-in/out); it
  * waits for that row and is dropped if that row was refused.
  */
-async function queueEvent(db, scope, { kind = 'event', label, body, settings, dependsOn }) {
+async function queueEvent(
+  db,
+  scope,
+  { kind = 'event', label, body, settings, dependsOn, reference }
+) {
   return insertRow(db, scope, {
     kind,
     label: label || '',
@@ -587,11 +709,21 @@ async function queueEvent(db, scope, { kind = 'event', label, body, settings, de
     body,
     needs_start: needsStart(settings || {}, kind),
     ...(dependsOn ? { depends_on: String(dependsOn) } : {}),
+    // What the event belongs to outside the journal (a cash entry), so it can be found from there.
+    ...(reference ? { reference: String(reference) } : {}),
   });
 }
 
-async function findRow(db, scope, id) {
-  return collection(db).findOne({ ...scopeFilter(scope), _id: String(id || '') });
+/* A row by its id, or else by the outside reference it was queued with. */
+async function findRow(db, scope, id, reference = '') {
+  const byId = id ? await collection(db).findOne({ ...scopeFilter(scope), _id: String(id) }) : null;
+  if (byId || !reference) {
+    return byId;
+  }
+  return collection(db).findOne(
+    { ...scopeFilter(scope), reference: String(reference) },
+    { sort: { order: -1 } }
+  );
 }
 
 /** The newest login or logout of an operator that was not refused. */
@@ -778,7 +910,7 @@ function buildReferencing(row, original, reference, now) {
       row.source.entry,
       reference,
       row.source.settings,
-      { now: now() }
+      { now: now(), actor: row.source.actor || undefined }
     );
   } else {
     body = receipt.buildReprintTransaction(original.body, reference, {

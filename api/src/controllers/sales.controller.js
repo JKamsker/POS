@@ -6075,6 +6075,13 @@ class SalesController extends BaseController {
 
       const data = req.body;
       const SaleModel = this.model || Sale;
+      // A sale not yet in the fiscal journal goes in as it is before the return.
+      await require('../services/efr-fiscalization').quietly('queue before refund', () =>
+        require('../services/efr-fiscalization').beforeSaleReturned(
+          data.sales_id || data.id || data.sale_id || data.sales_document_id,
+          { licenseId: BaseModel.license, branchId: BaseModel.currentBranch }
+        )
+      );
       const result = await salesService.returnSalesOrder(data, {
         SaleModel,
         deviceId: getRequestDeviceId(req),

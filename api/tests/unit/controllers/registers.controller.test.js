@@ -1347,6 +1347,63 @@ describe('EFR events', () => {
     record.mockRestore();
   });
 
+  test('an entry without a noted journal id is reversed by its reference', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({
+      status: true,
+      data: {},
+      removed: { entry_id: 'e-7', cashout_amount: 20 },
+    });
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, entry_id: 'e-7' } }),
+      mockRes()
+    );
+    // recordEvent reverses only a movement its journal holds under that reference.
+    expect(record).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        type: 'cash_in',
+        amount: 20,
+        reverses: '',
+        reversesReference: `${VALID_REG_ID}:e-7:out`,
+      })
+    );
+    record.mockRestore();
+  });
+
+  test('a pay-in carries its cash entry reference to the fiscal journal', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.registerInOutDetail = jest
+      .fn()
+      .mockResolvedValue({ status: true, data: { entry_id: 'e-3' } });
+    await ctrl.registerInDetail(
+      mockReq({ user: adminUser(), body: { in_amount: 5, cash_register_id: VALID_REG_ID } }),
+      mockRes()
+    );
+    expect(record).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'cash_in', reference: `${VALID_REG_ID}:e-3:in` })
+    );
+    record.mockRestore();
+  });
+
+  test('opening a register records its opening; resuming an open one does not', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.registeraddInsert = jest
+      .fn()
+      .mockResolvedValueOnce({ status: true, data: VALID_REG_ID })
+      .mockResolvedValueOnce({ status: true, data: VALID_REG_ID, resumed: true });
+    const body = { register_name: 'POS-1', opening_float: 100 };
+    await ctrl.registerAdd(mockReq({ user: adminUser(), body }), mockRes());
+    await ctrl.registerAdd(mockReq({ user: adminUser(), body }), mockRes());
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'opening', amount: 100 })
+    );
+    record.mockRestore();
+  });
+
   test('an entry that never reached the fiscal register is not reversed there', async () => {
     const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
     ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({

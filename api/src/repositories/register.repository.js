@@ -620,6 +620,8 @@ class RegisterRepository {
           status: true,
           data: String(document._id),
           message: SUCCESS_MESSAGES.REGISTER_OPENED,
+          // The session was already open: nothing new was opened (no fiscal opening).
+          resumed: true,
         };
       }
 
@@ -826,21 +828,47 @@ class RegisterRepository {
         lock_device_id: String(data.lock_device_id || 'unknown'),
       };
 
-      /* Remove the element by index and get back the one actually removed, in
-         one step: two deletes racing on the same index must each learn which
-         entry they took (the fiscal reversal is built from it). */
-      const index = Number(data.index);
-      if (!Number.isInteger(index) || index < 0) {
-        return { status: false, statusCode: 400, data: '', message: 'Invalid cash entry' };
+      /* Remove the entry and get back the one actually removed, in one
+         write: two deletes racing must each learn which entry they took (the
+         fiscal reversal is built from it). The entry is named by its own id;
+         an entry written before ids existed (or an old client) by its index. */
+      const entryId = typeof data.entry_id === 'string' ? data.entry_id.trim() : '';
+      let match;
+      let change;
+      if (entryId) {
+        match = { 'cashInOutDetail.entry_id': entryId };
+        change = { $pull: { cashInOutDetail: { entry_id: entryId } } };
+      } else {
+        const index = Number(data.index);
+        if (!Number.isInteger(index) || index < 0) {
+          return { status: false, statusCode: 400, data: '', message: 'Invalid cash entry' };
+        }
+        match = { [`cashInOutDetail.${index}`]: { $exists: true, $ne: null } };
+        // Everything before the index, then everything after it.
+        change = [
+          {
+            $set: {
+              cashInOutDetail: {
+                $concatArrays: [
+                  { $slice: ['$cashInOutDetail', index] },
+                  {
+                    $slice: [
+                      '$cashInOutDetail',
+                      index + 1,
+                      { $max: [1, { $size: '$cashInOutDetail' }] },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ];
       }
-      const before = await collection.findOneAndUpdate(
-        { ...filter, [`cashInOutDetail.${index}`]: { $exists: true, $ne: null } },
-        { $unset: { [`cashInOutDetail.${index}`]: 1 } },
-        { returnDocument: 'before', projection: { cashInOutDetail: 1 } }
-      );
+      const before = await collection.findOneAndUpdate({ ...filter, ...match }, change, {
+        returnDocument: 'before',
+        projection: { cashInOutDetail: 1 },
+      });
       const previous = before && before.value !== undefined ? before.value : before;
-      const removed = previous ? (previous.cashInOutDetail || [])[index] || null : null;
-
       if (!previous) {
         return {
           status: false,
@@ -849,13 +877,10 @@ class RegisterRepository {
           message: ERROR_MESSAGES.REGISTER_SESSION_LOCKED,
         };
       }
-
-      // Pull null values to compact the array
-      await collection.updateOne(filter, {
-        $pull: {
-          cashInOutDetail: null,
-        },
-      });
+      const entries = previous.cashInOutDetail || [];
+      const removed = entryId
+        ? entries.find((entry) => entry && entry.entry_id === entryId) || null
+        : entries[Number(data.index)] || null;
 
       return {
         status: true,

@@ -3750,7 +3750,8 @@ PosnicPro = {
              */
             if (data !== 'a4' && window.electronAPI.printer.printReceipt && PosnicPro.receiptData
                 && PosnicPro.printReceiptRaw(contents)) {
-                return;
+                // Handed to the raw path, which reports its own failures.
+                return Promise.resolve({ success: true });
             }
 
             let printUrl = PosnicPro.local.get('print_url');
@@ -3788,6 +3789,9 @@ PosnicPro = {
             html += '</div></div>';
             html += '</body></html>';
             
+            /* Resolves with { success } once the printer answered, so a caller
+               can act on an accepted print only (the EFR's duplicate receipt). */
+            return new Promise(function (settle) {
             // Wait a moment for CSS to load before printing
             setTimeout(function() {
                 /*
@@ -3816,15 +3820,18 @@ PosnicPro = {
                 .then(function (result) {
                     if (result && result.success) {
                     PosnicPro.afterPrint();
+                    settle({ success: true });
                     } else {
                     PosnicPro.alert(result && result.pending ? 'warning' : 'error', (result && result.error) ? result.error : 'Print failed');
+                    settle({ success: false });
                     }
                 })
                 .catch(function (err) {
                     PosnicPro.alert('error', (err && err.message) ? err.message : PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+                    settle({ success: false });
                 });
             }, 200); // Wait 200ms for CSS to load
-            return;
+            });
         }
         
             // Web: existing iframe print
@@ -3869,17 +3876,22 @@ PosnicPro = {
         // Open the print dialog only once its images and styles have loaded.
         var frameWindow = frame1[0].contentWindow || (frame1[0].contentDocument && frame1[0].contentDocument.defaultView);
         if (frameWindow && typeof frameWindow.print === 'function') {
-            PosnicPro.waitForPrintAssets(frameWindow.document).then(function () {
+            /* The browser's dialog does not say whether the person printed;
+               opening it counts as the print. */
+            var opened = PosnicPro.waitForPrintAssets(frameWindow.document).then(function () {
                 try {
                     frameWindow.focus();
                     frameWindow.print();
+                    return { success: true };
                 } catch (e) {
                     PosnicPro.alert('error', PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+                    return { success: false };
                 }
             }).catch(function (error) {
                 console.warn('[print]', error.message);
                 $(frame1).remove();
                 PosnicPro.alert('error', PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+                return { success: false };
             });
 
             // Best-effort cleanup after printing.
@@ -3891,8 +3903,9 @@ PosnicPro = {
                     // ignore cleanup errors
                 }
             };
+            return opened;
         }
-
+        return Promise.resolve({ success: false });
     },
     printBarcode: function () {
         var value = $("#barcodeValue").val();
