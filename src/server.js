@@ -550,6 +550,10 @@ module.exports = async function startServer(options = {}) {
 
     // Do not redirect the Electron window until Express accepts requests.
     await serverReady;
+    // Fiscal receipts (EFR) left waiting before the till was closed are resent
+    // without waiting for the next sale, once the till serves requests;
+    // api/server.js, which does it on a server, is not executed here.
+    require(path.join(apiPath, 'src/services/efr-fiscalization')).startBackgroundRecovery(mongoose.connection.db);
     if (process.env.POSNIC_BUSINESS_LOCAL_REPORTING === '1') {
       try {
         const stopNotifications = require(path.join(apiPath, 'src/services/business-notification-worker')).startNotifications({

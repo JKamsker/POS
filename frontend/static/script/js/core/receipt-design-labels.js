@@ -183,6 +183,11 @@ PosnicPro.receiptDesignLabel = function (value, translate) {
     case "Width (% of printable area)": return translate('lang_rd_width_of_printable_area_', 'Width (% of printable area)');
     case "Your layout": return translate('lang_rd_your_layout', 'Your layout');
     case "printable width": return translate('lang_rd_printable_width', 'printable width');
+    case "Not a fiscal receipt - the fiscal receipt was printed by the fiscal printer": return translate('lang_rd_not_fiscal_receipt', 'Not a fiscal receipt - the fiscal receipt was printed by the fiscal printer');
+    case "Fiscal no.": return translate('lang_rd_fiscal_no', 'Fiscal no.');
+    case "Fiscal registration pending": return translate('lang_rd_fiscal_pending', 'Fiscal registration pending');
+    case "Not fiscally registered": return translate('lang_rd_not_fiscally_registered', 'Not fiscally registered');
+    case "Fiscal QR code": return translate('lang_rd_fiscal_qr_code', 'Fiscal QR code');
     default: return value;
     }
 };

@@ -1287,3 +1287,223 @@ describe('response format integrity (PHP-compatible { type, message, data })', (
     expect(payload).not.toHaveProperty('success');
   });
 });
+
+// =============================================================================
+// Fiscal register (EFR) events
+// =============================================================================
+
+describe('EFR events', () => {
+  const efr = require('../../../src/services/efr-fiscalization');
+  const OTHER_BRANCH = '64f8f2f4c2b9c0a1e4b44444';
+
+  test('each request reports its own branch, even when another request runs in between', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    let releaseFirst;
+    branchesService.getBranchById
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = () => resolve({ branch_name: 'A' });
+          })
+      )
+      .mockResolvedValueOnce({ branch_name: 'B' });
+    ctrl.service.registerInOutDetail = jest.fn().mockResolvedValue({ status: true, data: {} });
+    const user = (branch) => adminUser({ branch_id: branch, branch_name: undefined });
+    const first = ctrl.registerInDetail(
+      mockReq({ user: user(VALID_BRANCH), body: { in_amount: 5 } }),
+      mockRes()
+    );
+    await ctrl.registerInDetail(
+      mockReq({ user: user(OTHER_BRANCH), body: { in_amount: 7 } }),
+      mockRes()
+    );
+    releaseFirst();
+    await first;
+    const branches = record.mock.calls.map(([scope, event]) => [event.amount, scope.branchId]);
+    expect(branches).toEqual(
+      expect.arrayContaining([
+        [7, OTHER_BRANCH],
+        [5, VALID_BRANCH],
+      ])
+    );
+    record.mockRestore();
+  });
+
+  test('deleting a cash in/out entry reverses the fiscal movement it removed', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    const check = jest.spyOn(efr, 'canReverseCash').mockResolvedValue({ ok: true });
+    ctrl.registerModel.getCollection = jest.fn().mockResolvedValue({
+      findOne: jest.fn().mockResolvedValue({
+        cashInOutDetail: [{ cashin_amount: 50, efr_in: 'journal-1' }],
+      }),
+    });
+    ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({
+      status: true,
+      data: {},
+      removed: { cashin_amount: 50, efr_in: 'journal-1' },
+    });
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, index: 0 } }),
+      mockRes()
+    );
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ branchId: VALID_BRANCH }),
+      expect.objectContaining({ type: 'cash_out', amount: 50, reverses: 'journal-1' })
+    );
+    // An entry from before ids: the delete is bound to its checked contents.
+    expect(ctrl.service.deleteCashInOut).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expected_entry: { cashin_amount: 50, efr_in: 'journal-1' },
+      })
+    );
+    record.mockRestore();
+    check.mockRestore();
+  });
+
+  test('a cash entry is not deleted while its reversal route cannot be told', async () => {
+    const check = jest
+      .spyOn(efr, 'canReverseCash')
+      .mockResolvedValue({ ok: false, reason: 'unknown' });
+    ctrl.registerModel.getCollection = jest.fn().mockResolvedValue({
+      findOne: jest.fn().mockResolvedValue({
+        cashInOutDetail: [{ entry_id: 'e-2', cashin_amount: 10 }],
+      }),
+    });
+    ctrl.service.deleteCashInOut = jest.fn();
+    const res = mockRes();
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, entry_id: 'e-2' } }),
+      res
+    );
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(ctrl.service.deleteCashInOut).not.toHaveBeenCalled();
+    check.mockRestore();
+  });
+
+  test('a failed register read refuses the delete instead of allowing it', async () => {
+    ctrl.registerModel.getCollection = jest.fn().mockRejectedValue(new Error('db down'));
+    ctrl.service.deleteCashInOut = jest.fn();
+    const res = mockRes();
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, index: 0 } }),
+      res
+    );
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(ctrl.service.deleteCashInOut).not.toHaveBeenCalled();
+  });
+
+  test('an entry registered by another fiscal register is not deleted here', async () => {
+    const check = jest.spyOn(efr, 'canReverseCash').mockResolvedValue({ ok: false });
+    ctrl.registerModel.getCollection = jest.fn().mockResolvedValue({
+      findOne: jest.fn().mockResolvedValue({
+        cashInOutDetail: [{ entry_id: 'e-1', cashin_amount: 10, efr_in: 'j-elsewhere' }],
+      }),
+    });
+    ctrl.service.deleteCashInOut = jest.fn();
+    const res = mockRes();
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, entry_id: 'e-1' } }),
+      res
+    );
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(ctrl.service.deleteCashInOut).not.toHaveBeenCalled();
+    expect(check).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        reverses: 'j-elsewhere',
+        reversesReference: `${VALID_REG_ID}:e-1:in`,
+      })
+    );
+    check.mockRestore();
+  });
+
+  test('an entry without a noted journal id is reversed by its reference', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({
+      status: true,
+      data: {},
+      removed: { entry_id: 'e-7', cashout_amount: 20 },
+    });
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, entry_id: 'e-7' } }),
+      mockRes()
+    );
+    // recordEvent reverses only a movement its journal holds under that reference.
+    expect(record).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        type: 'cash_in',
+        amount: 20,
+        reverses: '',
+        reversesReference: `${VALID_REG_ID}:e-7:out`,
+      })
+    );
+    record.mockRestore();
+  });
+
+  test('a pay-in carries its cash entry reference to the fiscal journal', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.registerInOutDetail = jest
+      .fn()
+      .mockResolvedValue({ status: true, data: { entry_id: 'e-3' } });
+    await ctrl.registerInDetail(
+      mockReq({ user: adminUser(), body: { in_amount: 5, cash_register_id: VALID_REG_ID } }),
+      mockRes()
+    );
+    expect(record).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'cash_in', reference: `${VALID_REG_ID}:e-3:in` })
+    );
+    record.mockRestore();
+  });
+
+  test('opening a register records its opening; resuming an open one does not', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.registeraddInsert = jest
+      .fn()
+      .mockResolvedValueOnce({ status: true, data: VALID_REG_ID })
+      .mockResolvedValueOnce({ status: true, data: VALID_REG_ID, resumed: true });
+    const body = { register_name: 'POS-1', opening_float: 100 };
+    await ctrl.registerAdd(mockReq({ user: adminUser(), body }), mockRes());
+    await ctrl.registerAdd(mockReq({ user: adminUser(), body }), mockRes());
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ type: 'opening', amount: 100 })
+    );
+    record.mockRestore();
+  });
+
+  test('an entry that never reached the fiscal register is not reversed there', async () => {
+    const record = jest.spyOn(efr, 'recordEvent').mockResolvedValue(null);
+    ctrl.service.deleteCashInOut = jest.fn().mockResolvedValue({
+      status: true,
+      data: {},
+      removed: { cashin_amount: 50 },
+    });
+    await ctrl.deleteCashInOut(
+      mockReq({ user: adminUser(), body: { register_id: VALID_REG_ID, index: 0 } }),
+      mockRes()
+    );
+    expect(record).not.toHaveBeenCalled();
+    record.mockRestore();
+  });
+
+  test('a registered pay-in is noted on its cash entry', async () => {
+    jest.spyOn(efr, 'recordEvent').mockResolvedValue({ status: 'registered', journal_id: 'j-9' });
+    const updateOne = jest.fn().mockResolvedValue({ matchedCount: 1 });
+    ctrl.registerModel.getCollection = jest.fn().mockResolvedValue({ updateOne });
+    ctrl.service.registerInOutDetail = jest
+      .fn()
+      .mockResolvedValue({ status: true, data: { entry_id: 'e-1' } });
+    await ctrl.registerInDetail(
+      mockReq({ user: adminUser(), body: { in_amount: 5, cash_register_id: VALID_REG_ID } }),
+      mockRes()
+    );
+    expect(updateOne).toHaveBeenCalledWith(
+      expect.objectContaining({ 'cashInOutDetail.entry_id': 'e-1' }),
+      { $set: { 'cashInOutDetail.$.efr_in': 'j-9' } }
+    );
+    efr.recordEvent.mockRestore();
+  });
+});

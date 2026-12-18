@@ -7,7 +7,13 @@ jest.mock('dotenv', () => ({ config: jest.fn() }));
 
 class MockObjectId {
   constructor(val) {
-    if (val === undefined || val === null || val === '') {
+    if (val === undefined) {
+      // A new id, as `new ObjectId()` makes one.
+      MockObjectId.counter = (MockObjectId.counter || 0) + 1;
+      this._val = `generated${MockObjectId.counter}`;
+      return;
+    }
+    if (val === null || val === '') {
       throw new Error('Invalid ObjectId: ' + val);
     }
     this._val = String(val);
@@ -2140,13 +2146,121 @@ describe('restoreBackup', () => {
       toArray: jest
         .fn()
         .mockResolvedValue([
-          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', branch_id: BRANCH_ID },
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'customers', branch_id: BRANCH_ID },
         ]),
     });
     col.findOne.mockResolvedValue(null);
     const r = await m.restoreBackup([BRANCH_ID]);
     expect(r.status).toBe(true);
     expect(r.message).toBe('Document Restored successfully');
+    expect(col.deleteMany).toHaveBeenCalled();
+  });
+
+  test('a restored sale keeps its backup as a deletion marker for the fiscal register', async () => {
+    const tag = jest
+      .spyOn(require('../../../src/utils/installation-tag'), 'installationTag')
+      .mockResolvedValue('AB12');
+    const getDb = jest.spyOn(BaseModel, 'getDb').mockResolvedValue({});
+    col.find.mockReturnValue({
+      toArray: jest
+        .fn()
+        .mockResolvedValue([
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', branch_id: BRANCH_ID },
+        ]),
+    });
+    col.findOne.mockResolvedValue(null);
+    const r = await m.restoreBackup([BRANCH_ID]);
+    expect(r.status).toBe(true);
+    expect(col.insertOne).toHaveBeenCalledWith(
+      expect.objectContaining({ origin_installation: 'AB12' })
+    );
+    // The new id is noted on the backup before the insert, so a retry does not insert twice.
+    const restoredTo = col.insertOne.mock.calls[0][0]._id;
+    expect(col.updateOne).toHaveBeenCalledWith(
+      expect.objectContaining({ _id: expect.anything() }),
+      { $set: { restored_to: restoredTo } }
+    );
+    expect(col.updateOne.mock.invocationCallOrder[0]).toBeLessThan(
+      col.insertOne.mock.invocationCallOrder[0]
+    );
+    expect(col.deleteMany).not.toHaveBeenCalled();
+    // The marker keeps the till that made the deleted sale and is flagged as body-less.
+    const [, pipeline] = col.updateMany.mock.calls[0];
+    expect(pipeline[0].$project).toEqual(
+      expect.objectContaining({ origin_installation: 1, restored_to: 1, branch_id: 1 })
+    );
+    expect(pipeline[0].$project.items).toBeUndefined();
+    expect(pipeline[1].$set).toEqual(expect.objectContaining({ body_discarded: true }));
+    tag.mockRestore();
+    getDb.mockRestore();
+  });
+
+  test('a retried restore finds the copy it already inserted and the markers it left', async () => {
+    const tag = jest
+      .spyOn(require('../../../src/utils/installation-tag'), 'installationTag')
+      .mockResolvedValue('AB12');
+    const getDb = jest.spyOn(BaseModel, 'getDb').mockResolvedValue({});
+    const restoredTo = new MockObjectId('restored1');
+    col.find.mockReturnValue({
+      toArray: jest.fn().mockResolvedValue([
+        {
+          _id: new MockObjectId(BRANCH_ID),
+          document_name: 'sales',
+          branch_id: BRANCH_ID,
+          restored_to: restoredTo,
+        },
+        {
+          _id: new MockObjectId('marker1'),
+          document_name: 'sales',
+          body_discarded: true,
+          restored_at: new Date(),
+        },
+      ]),
+    });
+    // No document under the backup's own id; the restored copy exists.
+    col.findOne.mockImplementation(async (filter) =>
+      filter._id === restoredTo ? { _id: restoredTo } : null
+    );
+    const r = await m.restoreBackup([BRANCH_ID, 'marker1']);
+    expect(r.status).toBe(true);
+    expect(col.insertOne).not.toHaveBeenCalled();
+    expect(col.updateMany).toHaveBeenCalledTimes(1);
+    tag.mockRestore();
+    getDb.mockRestore();
+  });
+
+  test('a copy that is only a sync marker is not restored', async () => {
+    col.find.mockReturnValue({
+      toArray: jest
+        .fn()
+        .mockResolvedValue([
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', body_discarded: true },
+        ]),
+    });
+    const r = await m.restoreBackup([BRANCH_ID]);
+    expect(r.status).toBe(false);
+    expect(col.insertOne).not.toHaveBeenCalled();
+  });
+
+  test('a sale is not restored while this till cannot read its own code; the backup stays', async () => {
+    const tag = jest
+      .spyOn(require('../../../src/utils/installation-tag'), 'installationTag')
+      .mockResolvedValue('');
+    const getDb = jest.spyOn(BaseModel, 'getDb').mockResolvedValue({});
+    col.find.mockReturnValue({
+      toArray: jest
+        .fn()
+        .mockResolvedValue([
+          { _id: new MockObjectId(BRANCH_ID), document_name: 'sales', branch_id: BRANCH_ID },
+        ]),
+    });
+    col.findOne.mockResolvedValue(null);
+    const r = await m.restoreBackup([BRANCH_ID]);
+    expect(r.status).toBe(false);
+    expect(col.insertOne).not.toHaveBeenCalled();
+    expect(col.deleteMany).not.toHaveBeenCalled();
+    tag.mockRestore();
+    getDb.mockRestore();
   });
 
   test('replaces existing doc when already present in target', async () => {

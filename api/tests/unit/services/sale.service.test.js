@@ -1451,6 +1451,7 @@ describe('SalesService', () => {
               taxed: true,
               tax_name: 'GST 9%',
               tax_amount: 4.5,
+              tax_rate: 9,
               source: 'manual',
             },
             {

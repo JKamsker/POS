@@ -620,6 +620,8 @@ class RegisterRepository {
           status: true,
           data: String(document._id),
           message: SUCCESS_MESSAGES.REGISTER_OPENED,
+          // The session was already open: nothing new was opened (no fiscal opening).
+          resumed: true,
         };
       }
 
@@ -762,6 +764,8 @@ class RegisterRepository {
       const collection = await this.model.getCollection('cashregister');
 
       const cashInOutCollectionData = {
+        // Names this movement for later writes (its fiscal registration, EFR).
+        entry_id: new ObjectId().toHexString(),
         cashin_amount: parseFloat(data.in_amount) || 0.0,
         cashout_amount: parseFloat(data.out_amount) || 0.0,
         cashin_description: (data.in_description || '').trim(),
@@ -824,32 +828,73 @@ class RegisterRepository {
         lock_device_id: String(data.lock_device_id || 'unknown'),
       };
 
-      // Use $unset to remove the specific array element by index
-      const result = await collection.updateOne(filter, {
-        $unset: {
-          [`cashInOutDetail.${data.index}`]: 1,
-        },
+      /* Remove the entry and get back the one actually removed, in one
+         write: two deletes racing must each learn which entry they took (the
+         fiscal reversal is built from it). The entry is named by its own id;
+         an entry written before ids existed (or an old client) by its index. */
+      const entryId = typeof data.entry_id === 'string' ? data.entry_id.trim() : '';
+      let match;
+      let change;
+      if (entryId) {
+        match = { 'cashInOutDetail.entry_id': entryId };
+        change = { $pull: { cashInOutDetail: { entry_id: entryId } } };
+      } else {
+        const index = Number(data.index);
+        if (!Number.isInteger(index) || index < 0) {
+          return { status: false, statusCode: 400, data: '', message: 'Invalid cash entry' };
+        }
+        /* The entry the caller checked, if it says which: an index alone can
+           point at another entry once a concurrent delete shifted the list. */
+        match =
+          data.expected_entry && typeof data.expected_entry === 'object'
+            ? { [`cashInOutDetail.${index}`]: data.expected_entry }
+            : { [`cashInOutDetail.${index}`]: { $exists: true, $ne: null } };
+        // Everything before the index, then everything after it.
+        change = [
+          {
+            $set: {
+              cashInOutDetail: {
+                $concatArrays: [
+                  { $slice: ['$cashInOutDetail', index] },
+                  {
+                    $slice: [
+                      '$cashInOutDetail',
+                      index + 1,
+                      { $max: [1, { $size: '$cashInOutDetail' }] },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ];
+      }
+      const before = await collection.findOneAndUpdate({ ...filter, ...match }, change, {
+        returnDocument: 'before',
+        projection: { cashInOutDetail: 1 },
       });
-
-      if (!result.matchedCount) {
+      const previous = before && before.value !== undefined ? before.value : before;
+      if (!previous) {
+        // The session is still ours, so the entry itself changed or is gone.
+        const ours = await collection.findOne(filter, { projection: { _id: 1 } });
         return {
           status: false,
           statusCode: 409,
           data: '',
-          message: ERROR_MESSAGES.REGISTER_SESSION_LOCKED,
+          message: ours
+            ? 'This cash entry has changed. Reload the register and try again.'
+            : ERROR_MESSAGES.REGISTER_SESSION_LOCKED,
         };
       }
-
-      // Pull null values to compact the array
-      await collection.updateOne(filter, {
-        $pull: {
-          cashInOutDetail: null,
-        },
-      });
+      const entries = previous.cashInOutDetail || [];
+      const removed = entryId
+        ? entries.find((entry) => entry && entry.entry_id === entryId) || null
+        : entries[Number(data.index)] || null;
 
       return {
         status: true,
         data: {},
+        removed,
         message: SUCCESS_MESSAGES.REGISTER_CASH_ENTRY_DELETED,
       };
     } catch (error) {

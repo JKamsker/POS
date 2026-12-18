@@ -793,6 +793,36 @@ const saleSchema = new mongoose.Schema(
       type: Date,
     },
 
+    /*
+     * THE FISCAL REGISTRATION, when the shop fiscalizes through the efsta
+     * Fiscal Register (services/efr-fiscalization.js). Written by that
+     * service only: status (registered / pending / rejected), the fiscal
+     * number FN and receipt number TN the EFR assigned, and the signature
+     * data the receipt must print (code as QR, tags as label: value).
+     * Declared because the schema is strict - see invoice_key above.
+     */
+    efr: {
+      type: mongoose.Schema.Types.Mixed,
+    },
+    /*
+     * The installation (till) that wrote this sale: its device_meta code
+     * (utils/installation-tag.js). Stamped once on insert, never changed, and
+     * carried by sync, so with several tills in one branch - each next to its
+     * own fiscal register - only the till that made a sale registers it.
+     */
+    origin_installation: {
+      type: String,
+    },
+    /*
+     * The installation's code could not be read when this sale was written.
+     * Kept apart from a sale that never had a stamp (written before stamps
+     * existed): no till claims it for fiscal registration on that ground; its
+     * bill number, which carries the code of the till that made it, decides.
+     */
+    origin_unresolved: {
+      type: Boolean,
+    },
+
     // The invoice this sale was recorded from (INVOICING_MODULE_DESIGN).
     // Same lesson as invoice_key: the schema is strict, so an undeclared
     // field is stripped without a word and the invoice never learns it was
@@ -844,6 +874,26 @@ const saleSchema = new mongoose.Schema(
 // Add plugins
 saleSchema.plugin(toJSON);
 saleSchema.plugin(paginate);
+
+// Which installation made this sale (utils/installation-tag.js). Synced sales
+// arrive through the sync agent, not this hook, so they keep their own.
+saleSchema.pre('save', async function () {
+  if (this.isNew && !this.origin_installation) {
+    const tag = await require('../utils/installation-tag').installationTag(
+      this.constructor.db && this.constructor.db.db
+    );
+    if (tag) {
+      this.origin_installation = tag;
+    } else {
+      this.origin_unresolved = true;
+      // This installation stamps it later (installation-tag.adoptUnresolved).
+      await require('../utils/installation-tag').noteUnresolved(
+        this.constructor.db && this.constructor.db.db,
+        this._id
+      );
+    }
+  }
+});
 
 // Pre-save hook: Generate sales_id and sync fields
 saleSchema.pre('save', async function () {
@@ -2424,6 +2474,20 @@ Sale.kioskOrderModel = async function (data) {
     };
 
     const saleCollectionData = { ...insertData, ...updateData };
+    saleCollectionData.origin_installation =
+      await require('../utils/installation-tag').installationTag(
+        currentConnection(mongoose.connection).db
+      );
+    if (!saleCollectionData.origin_installation) {
+      // Unresolved, not unstamped: see origin_unresolved in the schema.
+      delete saleCollectionData.origin_installation;
+      saleCollectionData.origin_unresolved = true;
+      saleCollectionData._id = saleCollectionData._id || new mongoose.Types.ObjectId();
+      await require('../utils/installation-tag').noteUnresolved(
+        currentConnection(mongoose.connection).db,
+        saleCollectionData._id
+      );
+    }
     const insertOneResult = await saleCollection.insertOne(saleCollectionData);
 
     const saleAddData = {

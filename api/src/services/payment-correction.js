@@ -172,6 +172,14 @@ async function recover(db, c, id) {
           payment_mode,
           updated_date: new Date(),
           updated_by: job.actor,
+          updated_by_id: ObjectId.isValid(job.actorId) ? new ObjectId(job.actorId) : job.actorId,
+          /* The changed tender is a corrected fiscal receipt (EFR). Marked with
+             the change itself, so a stop before the fiscal call, a replay or a
+             completion through read() still reaches the fiscal register: its
+             sweep takes up every sale marked so. */
+          ...(sale.efr && typeof sale.efr === 'object'
+            ? { 'efr.dirty': 'edit', 'efr.dirty_rev': new ObjectId().toHexString() }
+            : {}),
         },
         $push: {
           payment_corrections: {
@@ -187,6 +195,20 @@ async function recover(db, c, id) {
         },
       }
     );
+    if (!sale.efr || typeof sale.efr !== 'object') {
+      /* The read above can predate the sale's first fiscal snapshot (written
+         by the EFR hook in the meantime): mark it on the stored sale too. */
+      await sales.updateOne(
+        { ...scope(c), _id: id, efr: { $type: 'object' }, 'payment_corrections.id': job.id },
+        {
+          $set: {
+            'efr.dirty': 'edit',
+            'efr.dirty_rev': new ObjectId().toHexString(),
+            updated_date: new Date(),
+          },
+        }
+      );
+    }
     for (const registerId of job.registers) {
       await registers.updateOne(
         { ...scope(c), _id: registerId, payment_correction_locks: job.id },
@@ -271,7 +293,11 @@ async function save(req) {
   if (previous) {
     if (previous.fingerprint !== requestHash)
       fail('This request was already used. Reopen the correction.', 409);
-    return { saved: true, print: [true, 'true'].includes(c.branch.printall) };
+    return {
+      saved: true,
+      print: [true, 'true'].includes(c.branch.printall),
+      ...(sale.efr ? { efr: sale.efr } : {}),
+    };
   }
   if (![true, 'true'].includes(c.branch.allow_payment_correction))
     fail('Enable payment corrections in Sale settings first.', 403);
@@ -322,6 +348,26 @@ async function save(req) {
     );
   if (!claimed.matchedCount) fail('This sale changed. Reopen and review it.', 409);
   await recover(req.db, c, id);
-  return { saved: true, print: [true, 'true'].includes(c.branch.printall) };
+  const efr = await fiscalize(req, c, id);
+  return {
+    saved: true,
+    print: [true, 'true'].includes(c.branch.printall),
+    ...(efr ? { efr } : {}),
+  };
+}
+/* A changed tender is a corrected receipt for the fiscal register (EFR; off
+   unless the shop switched it on). Never fails or holds up the correction. */
+function fiscalize(req, c, id) {
+  const efr = require('./efr-fiscalization');
+  return efr.quietly('payment correction', () =>
+    efr.afterSaleSaved(
+      String(id),
+      { licenseId: c.license, branchId: c.branchId },
+      {
+        db: req.db,
+        actor: { id: req.user._id, name: req.user.username || req.user.name },
+      }
+    )
+  );
 }
 module.exports = { read, save, recover, REASONS, normalize };

@@ -133,6 +133,7 @@ PosnicPro.settings = {
         }
         if (PosnicPro.desktopSettings) { PosnicPro.desktopSettings.load(key); }
         if (key === 'taxmodule') { PosnicPro.settings.taxSystemLoad(); }
+        if (key === 'fiscalization' && PosnicPro.efrSettings) { PosnicPro.efrSettings.load(); }
         /* A list has to be fetched every time it is opened: a phone that
            signed in a minute ago belongs on it. */
         if (key === 'devices' && PosnicPro.handsets) { PosnicPro.handsets.load(); }

@@ -1120,6 +1120,9 @@
   "Invalid card": [
     "src/services/authorization.service.js"
   ],
+  "Invalid cash entry": [
+    "src/repositories/register.repository.js"
+  ],
   "Invalid category id": [
     "src/repositories/sale.repository.js"
   ],
@@ -2449,6 +2452,12 @@
   "The family needs a product name.": [
     "src/services/item.service.js"
   ],
+  "The fiscal register could not be checked for this cash movement. Try again.": [
+    "src/controllers/registers.controller.js"
+  ],
+  "The fiscal register is slow; the receipt is sent in the background.": [
+    "src/services/efr-fiscalization.js"
+  ],
   "The live voice service did not answer": [
     "src/services/ai.service.js"
   ],
@@ -2503,6 +2512,9 @@
   ],
   "This action is not enabled for your account. Ask an owner to review Ask Posnic Access & actions and your normal module permissions.": [
     "src/controllers/ask-posnic.controller.js"
+  ],
+  "This cash movement was registered by another fiscal register. Delete it on the till that recorded it.": [
+    "src/controllers/registers.controller.js"
   ],
   "This category details already exist in our system": [
     "src/models/customer-category.model.js",
@@ -3206,6 +3218,7 @@
     "src/repositories/shift.repository.js",
     "src/repositories/user.repository.js",
     "src/routes/categories.routes.js",
+    "src/routes/efr.routes.js",
     "src/services/item.service.js",
     "src/services/user.service.js"
   ],

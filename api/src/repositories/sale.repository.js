@@ -1,5 +1,6 @@
 const { recordedUserName } = require('../utils/recorded-user-name');
 const { reportableSales, reportSaleTotal } = require('../helpers/reportable-sales');
+const { saleBusinessDateBetween } = require('../helpers/sale-business-date');
 const pricingAuthority = require('../services/pricing-authority');
 const Money = require('../utils/currency');
 const serviceLine = require('../utils/service-line');
@@ -2973,8 +2974,9 @@ class SalesRepository {
         ...reportableSales(),
       };
 
+      // Filed by business date: a sale fiscalized late stays on its own day.
       const secondClause = {
-        updated_date: { $gte: fromDate, $lte: toDate },
+        ...saleBusinessDateBetween(fromDate, toDate),
         'items.tax_amount': { $gt: 0 },
         ...(BaseModel.license ? { license: BaseModel.license } : {}),
       };
@@ -5323,6 +5325,19 @@ class SalesRepository {
         require('../services/business-item-origin').withOriginalItemFacts(
           saleDocument,
           {
+            /* Fiscal register (EFR): a sale already registered gets its
+               return marked in the same write, so the return reaches the
+               register's journal even if the fiscal hook after the refund
+               fails or never runs (the sweep takes up marked sales). A
+               pending 'edit' mark covers returns too and stays. */
+            ...(saleDocument.efr && typeof saleDocument.efr === 'object'
+              ? {
+                  $set: {
+                    'efr.dirty': saleDocument.efr.dirty === 'edit' ? 'edit' : 'return',
+                    'efr.dirty_rev': new ObjectId().toHexString(),
+                  },
+                }
+              : {}),
             $push: {
               items_return: itemsReturnData,
               return_refund_transactions: {
@@ -14695,6 +14710,22 @@ class SalesRepository {
    */
   async insertSaleWithFreshNumber(salesCollection, document, branchId, { attempts = 5 } = {}) {
     document.origin = require('../utils/sale-origin').stamp(document);
+    if (!document.origin_installation) {
+      const tag = await require('../utils/installation-tag').installationTag(
+        await BaseModel.getDb()
+      );
+      if (tag) {
+        document.origin_installation = tag;
+      } else {
+        // Unresolved, not unstamped: see origin_unresolved in models/sale.model.js.
+        document.origin_unresolved = true;
+        document._id = document._id || new mongoose.Types.ObjectId();
+        await require('../utils/installation-tag').noteUnresolved(
+          await BaseModel.getDb(),
+          document._id
+        );
+      }
+    }
     if (document.license && branchId) {
       const settings = (await BaseModel.getDb()).collection('settings');
       document.wording_snapshot = await require('../services/document-wording-snapshot').capture(

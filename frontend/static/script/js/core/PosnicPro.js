@@ -3440,7 +3440,9 @@ PosnicPro = {
      * Returns false if it cannot handle this receipt, in which case printView
      * carries on down the HTML path. A receipt has to come out either way.
      */
-    printReceiptRaw: function (contents) {
+    /* `report`, when given, learns what the printers said: { success, printed }. */
+    printReceiptRaw: function (contents, report) {
+        var tell = typeof report === 'function' ? report : function () {};
         /*
          * The two paper settings can disagree - an older shop has a print type
          * but no width, and either can be edited alone. ESC/POS is for rolls,
@@ -3656,12 +3658,16 @@ PosnicPro = {
                         ? PosnicPro.i18n.t('lang_sent_to_printer', 'Sent to printer') + ': ' + where
                         : PosnicPro.i18n.t('lang_sent_to_printer', 'Sent to printer'));
                 }
+                var count = Number(result.printed);
+                tell({ success: true, printed: isNaN(count) ? 1 : count });
             } else {
                 PosnicPro.alert(result && result.pending ? 'warning' : 'error', (result && result.error) ? result.error : 'Print failed');
+                tell({ success: false, printed: 0 });
             }
         })
         .catch(function (err) {
             PosnicPro.alert('error', (err && err.message) ? err.message : PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+            tell({ success: false, printed: 0 });
         });
 
         return true;
@@ -3748,9 +3754,17 @@ PosnicPro = {
              * it is a real page, the layout is a page layout, and it prints
              * correctly today.
              */
-            if (data !== 'a4' && window.electronAPI.printer.printReceipt && PosnicPro.receiptData
-                && PosnicPro.printReceiptRaw(contents)) {
-                return;
+            /* The raw path answers once the printers have: only then is the
+               print accepted (or not). */
+            var rawAnswer;
+            var rawResult = new Promise(function (settle) { rawAnswer = settle; });
+            /* ESC/POS is built from the receipt's items and totals only: a
+               receipt with fiscal register data (QR, signature) prints as a
+               page, where that data is part of it. */
+            var fiscalReceipt = /class="rd-block rd-fiscal"/.test(String(contents));
+            if (data !== 'a4' && !fiscalReceipt && window.electronAPI.printer.printReceipt && PosnicPro.receiptData
+                && PosnicPro.printReceiptRaw(contents, rawAnswer)) {
+                return rawResult;
             }
 
             let printUrl = PosnicPro.local.get('print_url');
@@ -3788,6 +3802,9 @@ PosnicPro = {
             html += '</div></div>';
             html += '</body></html>';
             
+            /* Resolves with { success } once the printer answered, so a caller
+               can act on an accepted print only (the EFR's duplicate receipt). */
+            return new Promise(function (settle) {
             // Wait a moment for CSS to load before printing
             setTimeout(function() {
                 /*
@@ -3816,15 +3833,18 @@ PosnicPro = {
                 .then(function (result) {
                     if (result && result.success) {
                     PosnicPro.afterPrint();
+                    settle({ success: true });
                     } else {
                     PosnicPro.alert(result && result.pending ? 'warning' : 'error', (result && result.error) ? result.error : 'Print failed');
+                    settle({ success: false });
                     }
                 })
                 .catch(function (err) {
                     PosnicPro.alert('error', (err && err.message) ? err.message : PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+                    settle({ success: false });
                 });
             }, 200); // Wait 200ms for CSS to load
-            return;
+            });
         }
         
             // Web: existing iframe print
@@ -3869,17 +3889,23 @@ PosnicPro = {
         // Open the print dialog only once its images and styles have loaded.
         var frameWindow = frame1[0].contentWindow || (frame1[0].contentDocument && frame1[0].contentDocument.defaultView);
         if (frameWindow && typeof frameWindow.print === 'function') {
-            PosnicPro.waitForPrintAssets(frameWindow.document).then(function () {
+            /* The browser's dialog does not say whether the person printed;
+               opening it counts as the print. */
+            var opened = PosnicPro.waitForPrintAssets(frameWindow.document).then(function () {
                 try {
                     frameWindow.focus();
                     frameWindow.print();
+                    // A browser dialog: whether the person printed or cancelled is not known.
+                    return { success: true, dialog: true };
                 } catch (e) {
                     PosnicPro.alert('error', PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+                    return { success: false };
                 }
             }).catch(function (error) {
                 console.warn('[print]', error.message);
                 $(frame1).remove();
                 PosnicPro.alert('error', PosnicPro.i18n.t('lang_print_failed', 'Print failed'));
+                return { success: false };
             });
 
             // Best-effort cleanup after printing.
@@ -3891,8 +3917,9 @@ PosnicPro = {
                     // ignore cleanup errors
                 }
             };
+            return opened;
         }
-
+        return Promise.resolve({ success: false });
     },
     printBarcode: function () {
         var value = $("#barcodeValue").val();

@@ -1752,6 +1752,22 @@ describe('SalesController', () => {
 
   // ── returnSales ───────────────────────────────────────────────────────────────
   describe('returnSales', () => {
+    const efr = require('../../../src/services/efr-fiscalization');
+    beforeEach(() => {
+      // The fiscal pre-refund hook needs a database; its own tests cover it.
+      jest.spyOn(efr, 'beforeSaleReturned').mockResolvedValue(null);
+    });
+    afterEach(() => {
+      efr.beforeSaleReturned.mockRestore();
+    });
+
+    test('503 when the fiscal register could not be prepared', async () => {
+      efr.beforeSaleReturned.mockRejectedValueOnce(new Error('settings unreadable'));
+      const res = mockRes();
+      await ctrl.returnSales(mockReq({ body: { sale_id: VALID_ID, return_items: [] } }), res);
+      expect(res.status).toHaveBeenCalledWith(503);
+    });
+
     test('200 success', async () => {
       const res = mockRes();
       await ctrl.returnSales(mockReq({ body: { sale_id: VALID_ID, return_items: [] } }), res);

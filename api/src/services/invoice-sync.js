@@ -211,6 +211,24 @@ async function recordPayment(invoice, payment = {}, context = {}) {
     updated_date: now,
     updated_by: userName,
   };
+  /* Fiscal register (EFR): the payment is noted on the sale in the same
+     write, with its amount and means, so the NFS=PAY it needs is sent even
+     if this process stops before the hook below runs (the sweep takes up
+     the marked sale), and each payment is registered with its own means. */
+  const payIntent = {
+    $push: {
+      efr_pay_intents: {
+        amount,
+        method: method || 'Payment',
+        pending_before: before.balance,
+        at: now,
+      },
+    },
+  };
+  if (sale.efr && typeof sale.efr === 'object') {
+    saleSet['efr.dirty'] = 'edit';
+    saleSet['efr.dirty_rev'] = new ObjectId().toHexString();
+  }
 
   if (sale.customer_id && ObjectId.isValid(String(sale.customer_id))) {
     const customerId = new ObjectId(String(sale.customer_id));
@@ -269,7 +287,10 @@ async function recordPayment(invoice, payment = {}, context = {}) {
         $set: { pending: pendingAfter, type: 'out', updated_date: now },
       }
     );
-    await sales.updateOne({ _id: sale._id }, { $set: saleSet, $inc: { wallet_amount: amount } });
+    await sales.updateOne(
+      { _id: sale._id },
+      { $set: saleSet, $inc: { wallet_amount: amount }, ...payIntent }
+    );
     /* customer balance = money in - money out, the same sum the customer
        page and the transaction endpoint compute */
     const filter = { customer_id: customerId, license: sale.license };
@@ -291,7 +312,7 @@ async function recordPayment(invoice, payment = {}, context = {}) {
       .collection('customers')
       .updateOne({ _id: customerId }, { $set: { balance, updated_date: now } });
   } else {
-    await sales.updateOne({ _id: sale._id }, { $set: saleSet });
+    await sales.updateOne({ _id: sale._id }, { $set: saleSet, ...payIntent });
   }
 
   const InvoiceRepository = require('../repositories/invoice.repository');
@@ -302,6 +323,21 @@ async function recordPayment(invoice, payment = {}, context = {}) {
     context
   );
   const synced = await syncSale(sale._id, { invoiceId: String(invoice._id) });
+  /* Fiscal register: the payment of the open balance is a transaction of its
+     own (NFS=PAY). Does nothing when the branch does not fiscalize. */
+  const efr = require('./efr-fiscalization');
+  await efr.quietly('invoice payment', () =>
+    efr.afterSaleSaved(
+      String(sale._id),
+      { licenseId: sale.license, branchId: sale.branch_id },
+      {
+        db,
+        budgetMs: 5000,
+        paymentMethod: method || 'Payment',
+        actor: context.userId || userName ? { id: context.userId || '', name: userName } : null,
+      }
+    )
+  );
   /* the word comes from what was just written, not from the mirror's reply -
      the reply is the same truth a moment later, but the message must not
      depend on a round trip */
