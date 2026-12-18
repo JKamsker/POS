@@ -5724,5 +5724,19 @@
   "lang_efr_print_confirm_title": "Wurde der Beleg gedruckt?",
   "lang_efr_print_confirm": "Die Fiskalkasse erfasst jeden gedruckten Beleg. Bestätigen Sie nur, wenn er aus dem Drucker kam.",
   "lang_efr_print_confirm_yes": "Ja, gedruckt",
-  "lang_efr_print_confirm_no": "Nein"
+  "lang_efr_print_confirm_no": "Nein",
+  "lang_efr_country_auto": "Automatisch: das Land, das der EFR meldet",
+  "lang_efr_country_reported": "Der EFR meldet",
+  "lang_efr_country_unknown": "Der EFR hat sein Land noch nicht gemeldet; bis dahin gelten allgemeine Regeln.",
+  "lang_efr_country_mismatch": "Dieser EFR ist gebaut für",
+  "lang_efr_config_ok": "Belegkopf an den EFR gesendet.",
+  "lang_efr_config_failed": "Der EFR hat den Belegkopf nicht übernommen:",
+  "lang_efr_config_devices": "Eingabegeräte:",
+  "lang_efr_training_operators": "Bediener im Trainingsmodus",
+  "lang_efr_training_operators_hint": "Benutzernamen oder IDs, durch Kommas getrennt. Ihre Belege werden als Trainingsbelege registriert.",
+  "lang_efr_company_number": "Steuernummer des Unternehmens für den Belegkopf",
+  "lang_efr_company_number_hint": "Deutschland: Steuernummer. Schweden: Organisationsnummer. Wird nur mit dem Belegkopf gesendet.",
+  "lang_efr_send_config": "Belegkopf an den EFR senden",
+  "lang_efr_send_config_hint": "Unternehmen, Standort und Kasse aus dieser Filiale, in Deutschland auch die gekoppelten Handgeräte als Eingabegeräte. Aus lassen, wenn das EFR-Profil sie schon enthält.",
+  "lang_efr_payment": "Zahlung"
 }

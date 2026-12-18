@@ -4344,7 +4344,7 @@
                                                 <div class="form-group col-md-6">
                                                     <label for="efr_country"><lang class="lang_efr_country">Country of the EFR</lang></label>
                                                     <select class="form-control border-control" id="efr_country" name="country"
-                                                        data-search-aliases="Austria|Belgium|Czechia|Germany|Denmark|Spain|France|Croatia|Hungary|Italy|Lithuania|Norway|Poland|Portugal|Sweden|Slovenia|Slovakia">
+                                                        data-search-aliases="Austria|Belgium|Czechia|Germany|Denmark|Spain|France|Croatia|Hungary|Italy|Lithuania|Norway|Poland|Portugal|Sweden|Slovenia|Slovakia|Journal only|ZZ|EFR country auto">
                                                         <option value=""><lang class="lang_efr_generic">Generic</lang></option>
                                                     </select>
                                                     <small class="text-muted" id="efr_country_hint"><lang class="lang_efr_country_hint">Decides which country rules are added to every transaction.</lang></small>
@@ -4427,6 +4427,27 @@
                                                     <label for="efr_non_taxable_group"><lang class="lang_efr_non_taxable_group">Tax group for cash in/out</lang></label>
                                                     <input type="text" class="form-control border-control" id="efr_non_taxable_group" name="non_taxable_group" maxlength="10" placeholder="E">
                                                 </div>
+                                            </div>
+                                            <div class="form-row">
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_training_operators"><lang class="lang_efr_training_operators">Operators in training mode</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_training_operators" name="training_operators"
+                                                        data-search-aliases="training mode|training operator|test receipts cashier">
+                                                    <small class="text-muted"><lang class="lang_efr_training_operators_hint">User names or ids, separated by commas. Their receipts are registered as training receipts.</lang></small>
+                                                </div>
+                                                <div class="form-group col-md-6">
+                                                    <label for="efr_company_number"><lang class="lang_efr_company_number">Company tax number for the receipt header</lang></label>
+                                                    <input type="text" class="form-control border-control" id="efr_company_number" name="company_number" maxlength="40"
+                                                        data-search-aliases="Steuernummer|organisationsnummer|Cmp TIN|Cmp Org">
+                                                    <small class="text-muted"><lang class="lang_efr_company_number_hint">Germany: Steuernummer. Sweden: organisation number. Sent only with the receipt header.</lang></small>
+                                                </div>
+                                            </div>
+                                            <div class="custom-control custom-switch mb-3">
+                                                <input type="checkbox" class="custom-control-input" id="efr_send_config" name="send_config"
+                                                    data-search-aliases="receipt header|EFR Cfg|company data EFR|input devices handheld">
+                                                <label class="custom-control-label" for="efr_send_config"><lang class="lang_efr_send_config">Send the receipt header to the EFR</lang></label>
+                                                <small class="form-text text-muted"><lang class="lang_efr_send_config_hint">Company, location and terminal from this branch, and in Germany the paired handhelds as input devices. Off when the EFR profile already holds them.</lang></small>
+                                                <small class="form-text" id="efr_config_status" style="display:none"></small>
                                             </div>
                                             <div class="custom-control custom-switch mb-3">
                                                 <input type="checkbox" class="custom-control-input" id="efr_claim_unstamped" name="claim_unstamped" checked

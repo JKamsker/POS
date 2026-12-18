@@ -302,6 +302,21 @@ async function recordPayment(invoice, payment = {}, context = {}) {
     context
   );
   const synced = await syncSale(sale._id, { invoiceId: String(invoice._id) });
+  /* Fiscal register: the payment of the open balance is a transaction of its
+     own (NFS=PAY). Does nothing when the branch does not fiscalize. */
+  const efr = require('./efr-fiscalization');
+  await efr.quietly('invoice payment', () =>
+    efr.afterSaleSaved(
+      String(sale._id),
+      { licenseId: sale.license, branchId: sale.branch_id },
+      {
+        db,
+        budgetMs: 5000,
+        paymentMethod: method || 'Payment',
+        actor: context.userId || userName ? { id: context.userId || '', name: userName } : null,
+      }
+    )
+  );
   /* the word comes from what was just written, not from the mirror's reply -
      the reply is the same truth a moment later, but the message must not
      depend on a round trip */

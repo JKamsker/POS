@@ -1159,6 +1159,11 @@ PosnicPro.sales = {
         returns.filter(function (r) { return r && typeof r === 'object'; }).forEach(function (r) {
             html += '<div class="q-muted" style="overflow-wrap:anywhere">' + esc(t('lang_efr_return', 'Return')) + ': ' + esc(statusText(r)) + (r.fn ? ' &middot; ' + esc(r.fn) : '') + '</div>';
         });
+        /* Later payments of the open balance, each its own NFS=PAY transaction. */
+        var payments = d.efr_payments && typeof d.efr_payments === 'object' ? Object.keys(d.efr_payments).map(function (k) { return d.efr_payments[k]; }) : [];
+        payments.filter(function (r) { return r && typeof r === 'object'; }).forEach(function (r) {
+            html += '<div class="q-muted" style="overflow-wrap:anywhere">' + esc(t('lang_efr_payment', 'Payment')) + (r.amount ? ' ' + esc(r.amount) : '') + ': ' + esc(statusText(r)) + (r.fn ? ' &middot; ' + esc(r.fn) : '') + '</div>';
+        });
         return html + '</div>';
     },
     /* Email the bill's PDF - the address defaults to the customer's own. */

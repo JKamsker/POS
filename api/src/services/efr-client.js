@@ -12,7 +12,10 @@
  *                    answers the stored result with ErrorCode #DUPLICATE when
  *                    the transaction was already registered, so a retry can
  *                    never register a receipt twice.
- *   GET  /state      health, used by the settings page.
+ *   GET  /state      health, used by the settings page, and the country the
+ *                    EFR build is for (State.Country).
+ *   POST /cfg        company, location, terminal and input-device data for
+ *                    the receipt header (Cfg). Optional; see efr-config.js.
  *
  * Every answer carries Result.RC:
  *
@@ -232,16 +235,56 @@ function createEfrClient(config = {}, { transport = globalThis.fetch } = {}) {
     restart(body) {
       return send('/restart', body);
     },
-    /** EFR health for the settings page; never throws. */
+    /**
+     * EFR health for the settings page; never throws. Of the /state body only
+     * the two-letter country is kept.
+     */
     async state() {
       try {
         const answer = await call('GET', '/state');
-        return { reachable: answer.status === 200, status: answer.status };
+        const out = { reachable: answer.status === 200, status: answer.status };
+        const country = String(answer.payload?.Country || '')
+          .trim()
+          .toUpperCase();
+        if (out.reachable && /^[A-Z]{2}$/.test(country)) {
+          out.country = country;
+        }
+        return out;
       } catch (error) {
         return {
           reachable: false,
           status: 0,
           error: error?.name === 'AbortError' ? 'timeout' : 'connection failed',
+        };
+      }
+    },
+    /**
+     * POST /cfg. The EFR answers RC OK even when it refused a section; that
+     * shows only as an "e-" entry in Result.Warning. Never throws.
+     */
+    async config(body) {
+      try {
+        const answer = await call('POST', '/cfg', body);
+        const result = answer.payload?.Result || answer.payload?.Cfg?.Result || null;
+        const warnings = asArray(result?.Warning).map(warningText);
+        if (typeof result?.Warning === 'string') {
+          warnings.splice(0, warnings.length, result.Warning);
+        }
+        const errors = warnings.filter((entry) => /^e-/.test(entry));
+        return {
+          ok: answer.status === 200 && result?.RC === RC.OK && !errors.length,
+          status: answer.status,
+          rc: text(result?.RC),
+          warnings: warnings.slice(0, 20).map((entry) => entry.slice(0, 200)),
+          errors: errors.slice(0, 20).map((entry) => entry.slice(0, 200)),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          status: 0,
+          rc: '',
+          warnings: [],
+          errors: [error?.name === 'AbortError' ? 'timeout' : 'connection failed'],
         };
       }
     },

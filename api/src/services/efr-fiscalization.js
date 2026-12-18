@@ -40,7 +40,8 @@ const {
   normalizeBaseUrl,
 } = require('./efr-client');
 const receipt = require('./efr-receipt');
-const { COUNTRIES, countryProfile } = require('./efr-countries');
+const { AUTO, COUNTRIES, countryProfile } = require('./efr-countries');
+const { buildConfig } = require('./efr-config');
 const journal = require('./efr-fiscal-journal');
 const { installationTag, adoptUnresolved } = require('../utils/installation-tag');
 const { fiscalWritePipeline, saleBusinessDateBetween } = require('../helpers/sale-business-date');
@@ -78,7 +79,16 @@ const DEFAULTS = Object.freeze({
   operator_ssns: {},
   // This till registers sales that carry no till stamp (see ownerOf).
   claim_unstamped: true,
+  // Operators (user id or name) whose receipts are training receipts (ESR.Test).
+  training_operators: [],
+  // POST /cfg (company, location, terminal, DE input devices) from Posnic's data.
+  send_config: false,
+  // Cmp.TIN (DE Steuernummer) or Cmp.Org (SE organisation number) for /cfg.
+  company_number: '',
 });
+
+/* How often a till on "country: AUTO" asks the EFR again which country it is for. */
+const COUNTRY_CHECK_MS = 10 * 60 * 1000;
 
 function isTrue(value) {
   return value === true || value === 'true' || value === 1 || value === '1';
@@ -146,7 +156,7 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
   const country = String(merged.country || '')
     .trim()
     .toUpperCase();
-  if (country && !COUNTRIES[country]) {
+  if (country && country !== AUTO && !COUNTRIES[country]) {
     throw validationError('Unknown EFR country');
   }
   const tl = String(merged.tl ?? '').trim();
@@ -187,25 +197,60 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
     operator_tins: parseMap(merged.operator_tins, identifier),
     operator_ssns: parseMap(merged.operator_ssns, identifier),
     claim_unstamped: merged.claim_unstamped === undefined ? true : isTrue(merged.claim_unstamped),
+    training_operators: operatorList(merged.training_operators),
+    send_config: isTrue(merged.send_config),
+    company_number: identifier(String(merged.company_number || '').trim()),
   };
+}
+
+/* "anna, 64f0..." or ["anna"] -> ["anna", "64f0..."]: user names or ids. */
+function operatorList(value) {
+  const parts = Array.isArray(value) ? value : String(value || '').split(/[,;\n]/);
+  const out = [];
+  for (const part of parts) {
+    const entry = String(part ?? '')
+      .trim()
+      .slice(0, 80);
+    if (entry && !out.some((known) => known.toLowerCase() === entry.toLowerCase())) {
+      out.push(entry);
+    }
+    if (out.length >= 100) {
+      break;
+    }
+  }
+  return out;
+}
+
+/*
+ * "AUTO" follows the country the EFR reports (GET /state), stored as
+ * efr_country. Everything below works with the resolved country; the choice
+ * itself is kept in country_choice for the settings page.
+ */
+function resolveCountry(values) {
+  const choice = String(values.country || '').toUpperCase();
+  const detected = String(values.efr_country || '').toUpperCase();
+  const country = choice === AUTO ? (COUNTRIES[detected] ? detected : '') : choice;
+  return { ...values, country, country_choice: choice };
 }
 
 async function readSettings(db, scope) {
   if (!scope) {
-    return { ...DEFAULTS };
+    return resolveCountry({ ...DEFAULTS });
   }
   const row = await db
     .collection(SETTINGS)
     .findOne({ license: scope.license, branch_id: scope.branchId });
   if (!row) {
-    return { ...DEFAULTS };
+    return resolveCountry({ ...DEFAULTS });
   }
   const { _id, license, branch_id, updated_at, updated_by, ...values } = row;
-  return { ...DEFAULTS, ...values };
+  return resolveCountry({ ...DEFAULTS, ...values });
 }
 
 async function writeSettings(db, scope, input, { userId = '' } = {}) {
-  const previous = await readSettings(db, scope);
+  const stored = await readSettings(db, scope);
+  // The choice (AUTO or a code) is what the form edits, not the resolved country.
+  const previous = { ...stored, country: stored.country_choice };
   const settings = normalizeSettings(input, previous);
   /* From this moment on every finished sale must reach the EFR - also those
      written by paths that never call afterSaleSaved. The sweep reads it. */
@@ -229,7 +274,107 @@ async function writeSettings(db, scope, input, { userId = '' } = {}) {
   } else {
     forget(scope);
   }
-  return settings;
+  countryChecked.delete(scopeKey(scope));
+  configSent.delete(scopeKey(scope));
+  let saved = await readSettings(db, scope);
+  if (saved.enabled) {
+    // AUTO: which country the EFR is for, before the next sale needs it.
+    if (saved.country_choice === AUTO) {
+      await quietly('country check', () => checkCountry(db, scope, saved, { force: true }));
+      saved = await readSettings(db, scope);
+    }
+    // The receipt header, when the shop asked Posnic to send it.
+    if (saved.send_config) {
+      await quietly('config', () => sendConfig(db, scope, saved, { force: true }));
+      saved = await readSettings(db, scope);
+    }
+  }
+  return saved;
+}
+
+const countryChecked = new Map();
+
+/*
+ * Ask the EFR which country it is for. Stored as efr_country: AUTO follows it,
+ * a fixed country is compared with it on the settings page. Returns the
+ * country, or '' when the EFR did not say.
+ */
+async function checkCountry(db, scope, settings, { force = false, state = null } = {}) {
+  const key = scopeKey(scope);
+  const last = countryChecked.get(key) || 0;
+  if (!state && !force && Date.now() - last < COUNTRY_CHECK_MS) {
+    return settings.efr_country || '';
+  }
+  countryChecked.set(key, Date.now());
+  const answer =
+    state ||
+    (await createEfrClient({
+      url: settings.url,
+      timeoutMs: Math.min(settings.timeout_ms, 5000),
+    }).state());
+  const country = answer && answer.reachable ? String(answer.country || '') : '';
+  if (country && country !== settings.efr_country) {
+    await db
+      .collection(SETTINGS)
+      .updateOne(
+        { license: scope.license, branch_id: scope.branchId },
+        { $set: { efr_country: country, efr_country_at: new Date() } }
+      );
+  }
+  return country || settings.efr_country || '';
+}
+
+const configSent = new Map();
+
+async function branchHandsets(db, scope) {
+  const { ObjectId } = require('mongodb');
+  const ids = [scope.branchId];
+  if (ObjectId.isValid(scope.branchId)) {
+    ids.push(new ObjectId(scope.branchId));
+  }
+  return db
+    .collection('handsets')
+    .find({ branch_id: { $in: ids }, revoked: { $ne: true } })
+    .limit(200)
+    .toArray();
+}
+
+/*
+ * POST /cfg with what Posnic knows about the branch, once per process start
+ * (and on every settings save). The outcome is kept for the settings page.
+ */
+async function sendConfig(db, scope, settings, { force = false } = {}) {
+  if (!settings.send_config) {
+    return null;
+  }
+  const key = scopeKey(scope);
+  if (!force && configSent.has(key)) {
+    return configSent.get(key);
+  }
+  configSent.set(key, null);
+  const body = buildConfig(settings, await loadBranch(db, scope), await branchHandsets(db, scope));
+  const client = createEfrClient({ url: settings.url, timeoutMs: effectiveTimeout(settings) });
+  const outcome = await client.config(body);
+  const record = {
+    ok: outcome.ok,
+    at: new Date(),
+    warnings: outcome.warnings,
+    errors: outcome.errors,
+    devices: (body.Cfg.Dev || []).map((dev) => dev.Id),
+  };
+  if (outcome.status === 0) {
+    // Not reachable: tried again on the next drain.
+    configSent.delete(key);
+  } else {
+    configSent.set(key, record);
+  }
+  await db
+    .collection(SETTINGS)
+    .updateOne(
+      { license: scope.license, branch_id: scope.branchId },
+      { $set: { config_result: record } }
+    );
+  return record;
 }
 
 function receiptSettings(settings, branch = {}) {
@@ -246,6 +391,9 @@ function receiptSettings(settings, branch = {}) {
     nonTaxableGroup: settings.non_taxable_group,
     operatorTins: settings.operator_tins,
     operatorSsns: settings.operator_ssns,
+    trainingOperators: settings.training_operators || [],
+    // DE Pos.Dev only once the EFR knows the devices (sent with Cfg.Dev).
+    inputDevices: Boolean(settings.send_config && countryProfile(settings.country).inputDevice),
     currencyDigits: digits,
     timeZone: (branch && branch.time_zone) || '',
   };
@@ -508,6 +656,12 @@ function saleEfr(row, settings) {
   return snapshot;
 }
 
+/* What a NFS=PAY row paid: its PayA less the cleared open item. */
+function payAmount(body) {
+  const open = (body?.Tra?.ESR?.PayA || []).find((row) => row.PayG === 'open');
+  return open ? String(open.Amt).replace(/^-/, '') : '';
+}
+
 async function writeSnapshots(db, scope, rows, settings) {
   for (const row of rows) {
     if (!row.sale_id) {
@@ -522,6 +676,14 @@ async function writeSnapshots(db, scope, rows, settings) {
     } else if (row.kind === 'return' && row.return_id) {
       await writeSaleFields(db, row.sale_id, {
         [`efr_returns.${row.return_id}`]: journal.saleSnapshot(row),
+      });
+    } else if (row.kind === 'payment') {
+      // A later payment of the open balance (NFS=PAY), shown in Sales History.
+      await writeSaleFields(db, row.sale_id, {
+        [`efr_payments.${row._id}`]: {
+          ...journal.saleSnapshot(row),
+          amount: payAmount(row.body),
+        },
       });
     }
     if (row.state === journal.STATE.REGISTERED || row.state === journal.STATE.REJECTED) {
@@ -787,9 +949,18 @@ async function retryScope(db, scope) {
       forget(scope);
       return [];
     }
-    const settings = await readSettings(db, scope);
+    let settings = await readSettings(db, scope);
     if (!settings.enabled) {
       return [];
+    }
+    if (settings.country_choice === AUTO) {
+      const detected = await quietly('country check', () => checkCountry(db, scope, settings));
+      if (detected && detected !== settings.efr_country) {
+        settings = await readSettings(db, scope);
+      }
+    }
+    if (settings.send_config) {
+      await quietly('config', () => sendConfig(db, scope, settings));
     }
     await sweep(db, scope, settings, await loadBranch(db, scope));
     return drainScope(db, scope, settings);
@@ -996,6 +1167,8 @@ async function flagForOrigin(db, sale, reason) {
  * fiscalizes and the sale is finished. In Germany an order that is still
  * being served starts its TSE transaction here.
  *
+ * @param {string} [options.paymentMethod] how a later payment of the open
+ *   balance was made (an invoice payment), for its NFS=PAY transaction
  * @param {object} [options.actor] who changed it ({ id, name }); defaults to
  *   the sale's own user
  * @returns {Promise<object|null>} the sale's `efr` snapshot, or null when
@@ -1004,7 +1177,7 @@ async function flagForOrigin(db, sale, reason) {
 async function afterSaleSaved(
   saleId,
   context = {},
-  { db: givenDb, budgetMs = CHECKOUT_BUDGET_MS, actor = null } = {}
+  { db: givenDb, budgetMs = CHECKOUT_BUDGET_MS, actor = null, paymentMethod = '' } = {}
 ) {
   const scope = scopeOf(context);
   if (!saleId || !scope) {
@@ -1028,7 +1201,7 @@ async function afterSaleSaved(
   if (!isCompleted(sale) && !countryProfile(settings.country).startTransaction) {
     return null;
   }
-  const work = saveTask(saleId, context, db, actor);
+  const work = saveTask(saleId, context, db, actor, paymentMethod);
   const printer = countryProfile(settings.country).fiscalPrinter ? effectiveTimeout(settings) : 0;
   /* A fiscal printer prints while the till waits; past the budget the till
      would print its own receipt next to the fiscal one. Wait as long as the
@@ -1083,7 +1256,7 @@ function withinBudget(work, budgetMs, { printer = 0, fallback } = {}) {
   });
 }
 
-function saveTask(saleId, context, givenDb, actor) {
+function saveTask(saleId, context, givenDb, actor, paymentMethod = '') {
   return whenEnabled(context, givenDb, null, async ({ db, scope, settings }) => {
     const before = await loadSale(db, saleId);
     if (!before) {
@@ -1123,7 +1296,10 @@ function saveTask(saleId, context, givenDb, actor) {
     let row;
     try {
       await ensureLoggedIn(db, scope, prepared, operator);
-      row = await journal.queueSale(db, scope, sale, prepared, { actor: operator });
+      row = await journal.queueSale(db, scope, sale, prepared, {
+        actor: operator,
+        method: paymentMethod,
+      });
       // A return marked for this till (made elsewhere) is taken up with it: the mark is cleared below.
       if (hasReturns(sale)) {
         await queueReturns(db, scope, sale, prepared);
@@ -1710,20 +1886,36 @@ function reachability(state) {
 
 async function status(db, scope) {
   const settings = await readSettings(db, scope);
-  const profile = countryProfile(settings.country);
   const client = createEfrClient({
     url: settings.url,
     timeoutMs: Math.min(settings.timeout_ms, 5000),
   });
-  const [efr, pending, recent] = await Promise.all([
-    settings.enabled ? client.state().then(reachability) : Promise.resolve(null),
+  const [state, pending, recent] = await Promise.all([
+    settings.enabled ? client.state() : Promise.resolve(null),
     journal.pendingCount(db, scope),
     journal.recent(db, scope, { limit: 20 }),
   ]);
+  const efr = state ? reachability(state) : null;
+  let efrCountry = settings.efr_country || '';
+  if (state && state.reachable) {
+    efrCountry = await quietly('country check', () =>
+      checkCountry(db, scope, settings, { state })
+    ) || efrCountry;
+  }
+  const choice = settings.country_choice || '';
+  const country = choice === AUTO ? (COUNTRIES[efrCountry] ? efrCountry : '') : settings.country;
+  const profile = countryProfile(country);
   return {
     enabled: settings.enabled,
     url: settings.url,
-    country: settings.country,
+    country,
+    country_choice: choice,
+    efr_country: efrCountry,
+    // A fixed country that is not the one the EFR was built for.
+    country_mismatch: Boolean(
+      choice && choice !== AUTO && efrCountry && efrCountry !== choice
+    ),
+    config: settings.send_config ? settings.config_result || null : null,
     profile: {
       name: profile.name,
       fiscal_printer: profile.fiscalPrinter,

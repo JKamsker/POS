@@ -284,7 +284,7 @@ const countrySettings = (country, extra = {}) => ({
   ...extra,
 });
 
-test('all 17 efsta countries have a profile, anything else is generic', () => {
+test('all 17 efsta countries and the journal-only ZZ have a profile, anything else is generic', () => {
   assert.deepEqual(Object.keys(COUNTRIES).sort(), [
     'AT',
     'BE',
@@ -303,8 +303,13 @@ test('all 17 efsta countries have a profile, anything else is generic', () => {
     'SE',
     'SI',
     'SK',
+    'ZZ',
   ]);
   assert.equal(countryProfile('xx').name, 'Generic');
+  // ZZ: efsta's journal-only build signs nothing and asks nothing beyond the base.
+  const { name: _zz, ...zz } = countryProfile('ZZ');
+  const { name: _generic, ...generic } = countryProfile('');
+  assert.deepEqual(zz, generic);
   assert.equal(countryProfile('de').startTransaction, true);
 });
 
@@ -607,4 +612,137 @@ test('a correction is issued by the acting operator', () => {
   );
   assert.equal(body.Tra.ESR.Opr, 'bob-id');
   assert.equal(body.Tra.ESR.OprN, 'Bob');
+});
+
+/* ------------------------------------------------- country-specific extras */
+
+const {
+  buildOpenBalancePayment,
+  openBalanceSettlement,
+} = require('../src/services/efr-receipt');
+const { buildConfig } = require('../src/services/efr-config');
+
+test('DE: the handheld that took the order is Pos.Dev, once the EFR knows the devices', () => {
+  const handheld = sale({ client: { device_id: 'HH-7', device_model: 'Pixel' } });
+  const without = buildSaleTransaction(handheld, countrySettings('DE')).body.Tra.ESR;
+  assert.equal(without.PosA[0].Dev, undefined);
+  const settings = { ...countrySettings('DE'), inputDevices: true };
+  const esr = buildSaleTransaction(handheld, settings).body.Tra.ESR;
+  assert.equal(esr.PosA.find((row) => row._ === 'Pos').Dev, 'HH-7');
+  // Elsewhere there is no such field; a counter sale has no device.
+  assert.equal(
+    buildSaleTransaction(handheld, { ...countrySettings('AT'), inputDevices: true }).body.Tra.ESR
+      .PosA[0].Dev,
+    undefined
+  );
+  assert.equal(buildSaleTransaction(sale(), settings).body.Tra.ESR.PosA[0].Dev, undefined);
+});
+
+test('training operators: their receipts carry Test, others do not', () => {
+  const settings = { ...countrySettings('AT'), trainingOperators: ['anna'] };
+  assert.equal(buildSaleTransaction(sale(), settings).body.Tra.ESR.Test, '1');
+  const other = sale({ user_id: 'u2', user_name: 'Ben' });
+  assert.equal(buildSaleTransaction(other, settings).body.Tra.ESR.Test, undefined);
+  const byId = { ...countrySettings('AT'), trainingOperators: ['U2'] };
+  assert.equal(buildSaleTransaction(other, byId).body.Tra.ESR.Test, '1');
+});
+
+test('an open balance paid later: what was paid, and the open item cleared', () => {
+  const settings = countrySettings('AT');
+  const unpaid = buildSaleTransaction(
+    sale({ payment_status: 'Unpaid', multi_payment: null }),
+    settings
+  ).body;
+  const open = unpaid.Tra.ESR.PayA.find((row) => row.PayG === 'open');
+  assert.ok(open, 'registered with an open balance');
+  const partial = buildSaleTransaction(
+    sale({
+      payment_status: 'Partial',
+      partial_balance: 10,
+      payment_mode: 'Cash',
+      multi_payment: null,
+    }),
+    settings
+  ).body;
+  const first = openBalanceSettlement(unpaid, partial, {}, settings);
+  assert.equal(first.minor, 1000);
+  assert.deepEqual(first.lines, [{ group: 'cash', dsc: 'Cash', minor: 1000 }]);
+  const pay = buildOpenBalancePayment(first.lines, settings).Tra.ESR;
+  assert.equal(pay.NFS, 'PAY');
+  assert.equal(pay.T, '0.00');
+  assert.deepEqual(
+    pay.PayA.map((row) => [row.PayG, row.Amt]),
+    [
+      ['cash', '10.00'],
+      ['open', '-10.00'],
+    ]
+  );
+  assert.equal(sum(pay.PayA), 0);
+
+  // The rest by card later: only the new part, with the method the payment named.
+  const paid = buildSaleTransaction(
+    sale({ payment_mode: 'Cash', multi_payment: null }),
+    settings
+  ).body;
+  const second = openBalanceSettlement(unpaid, paid, first, settings, { method: 'Visa' });
+  assert.equal(second.minor, cents(open.Amt) - 1000);
+  assert.deepEqual(second.lines, [{ group: 'creditcard', dsc: 'Visa', minor: second.minor }]);
+  // Nothing new paid: nothing to register.
+  const third = openBalanceSettlement(unpaid, paid, { minor: cents(open.Amt) }, settings);
+  assert.equal(third.minor, 0);
+  assert.throws(() => buildOpenBalancePayment([], settings), /efr_payment_without_amount/);
+});
+
+test('Cfg: company, location and terminal; DE adds TIN and the handhelds, SE the Org', () => {
+  const branch = {
+    branch_name: 'Shop 1',
+    store_address: 'Main St 1',
+    pincode: '1010',
+    city: 'Wien',
+    branch_gstin_number: 'ATU1234',
+  };
+  const hardware = { HW: 'Linux', HWModel: 'linux x64' };
+  const at = buildConfig(
+    { country: 'AT', tl: '001', tt: '2', company_number: 'ignored' },
+    branch,
+    [],
+    { version: '1.9.2', hardware }
+  ).Cfg;
+  assert.deepEqual(at.Cmp, {
+    Nam: 'Shop 1',
+    Adr: 'Main St 1',
+    Zip: '1010',
+    City: 'Wien',
+    Ctry: 'AT',
+    TaxId: 'ATU1234',
+  });
+  assert.equal(at.Loc.TL, '001');
+  assert.deepEqual(at.Trm, {
+    TT: '2',
+    SW: 'Posnic',
+    SWVersion: '1.9.2',
+    HW: 'Linux',
+    HWModel: 'linux x64',
+  });
+  assert.equal(at.Dev, undefined);
+
+  const de = buildConfig(
+    { country: 'DE', company_number: '12/345/67890' },
+    branch,
+    [
+      { device_id: 'HH-7', model: 'Pixel 8', platform: 'android', app: 'captain', app_version: '2.1' },
+      { device_id: 'HH-8', revoked: true },
+    ],
+    { version: '1.9.2', hardware }
+  ).Cfg;
+  assert.equal(de.Cmp.TIN, '12/345/67890');
+  assert.deepEqual(de.Dev, [
+    { Id: 'HH-7', HW: 'android', HWModel: 'Pixel 8', SW: 'captain', SWVersion: '2.1', Serial: 'HH-7' },
+  ]);
+  const se = buildConfig({ country: 'SE', company_number: '373737-3737' }, branch, [], {
+    hardware,
+  }).Cfg;
+  assert.equal(se.Cmp.Org, '373737-3737');
+  // ZZ is not a country code for the header.
+  assert.equal(buildConfig({ country: 'ZZ' }, branch, [], { hardware }).Cfg.Cmp.Ctry, undefined);
 });

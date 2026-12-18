@@ -35,6 +35,13 @@
  *   operatorLogin  NFS=LOGIN/LOGOUT before the operator may sell (BE)
  *   reprint        a reprint must be registered as NFS=DUP (FR, SE; SE allows
  *                  only one copy)
+ *   inputDevice    Pos.Dev names the handheld that took the order (DE); the
+ *                  device must be in the EFR's Cfg.Dev list
+ *   companyNumber  the company number POST /cfg must carry: Cmp.TIN
+ *                  (DE Steuernummer) or Cmp.Org (SE organisation number)
+ *
+ * ZZ is efsta's "Journal only" build: it keeps the tamper-proof journal and
+ * signs nothing, so it asks nothing of the cash register beyond the base.
  */
 
 const BASE = Object.freeze({
@@ -58,6 +65,8 @@ const BASE = Object.freeze({
   openingBalance: false,
   operatorLogin: false,
   reprint: false,
+  inputDevice: false,
+  companyNumber: '',
   timeoutMs: 10000,
 });
 
@@ -85,6 +94,8 @@ const COUNTRIES = Object.freeze({
     startTransaction: true,
     category: true,
     sku: true,
+    inputDevice: true,
+    companyNumber: 'TIN',
   }),
   DK: profile('Denmark', { category: true }),
   ES: profile('Spain (VERI*FACTU / TicketBAI)', {}),
@@ -117,10 +128,15 @@ const COUNTRIES = Object.freeze({
     publicArticle: true,
     registrationTime: true,
     reprint: true,
+    companyNumber: 'Org',
   }),
   SI: profile('Slovenia (FURS)', { operatorTin: true }),
   SK: profile('Slovakia (eKasa)', { ...PRINTER, positionReference: true }),
+  ZZ: profile('Journal only (no fiscal signature)', {}),
 });
+
+/* Settings value for "use whatever country the EFR itself reports". */
+const AUTO = 'AUTO';
 
 const GENERIC = profile('Generic', {});
 
@@ -131,4 +147,4 @@ function countryProfile(code) {
   return COUNTRIES[key] || GENERIC;
 }
 
-module.exports = { COUNTRIES, GENERIC, countryProfile };
+module.exports = { AUTO, COUNTRIES, GENERIC, countryProfile };

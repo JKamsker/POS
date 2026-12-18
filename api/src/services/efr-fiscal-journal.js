@@ -73,7 +73,7 @@ const STATE = Object.freeze({
 });
 
 /* Kinds that open their own TSE transaction in Germany. */
-const STARTED_KINDS = ['sale', 'void', 'return', 'cash'];
+const STARTED_KINDS = ['sale', 'void', 'return', 'cash', 'payment'];
 
 function scopeFilter(scope) {
   return { license: String(scope.license), branch_id: String(scope.branchId) };
@@ -252,6 +252,10 @@ async function queueStart(db, scope, sale, settings) {
   });
 }
 
+function hasOpenBalance(body) {
+  return (body?.Tra?.ESR?.PayA || []).some((row) => row.PayG === 'open');
+}
+
 /* Same articles and totals; only the open balance of the registered receipt got paid. */
 function isSettlement(registered, next) {
   const before = registered?.Tra?.ESR;
@@ -271,7 +275,13 @@ function isSettlement(registered, next) {
  *
  * @returns {Promise<object>} the journal row standing for this sale
  */
-async function queueSale(db, scope, sale, settings, { now = new Date(), actor = null } = {}) {
+async function queueSale(
+  db,
+  scope,
+  sale,
+  settings,
+  { now = new Date(), actor = null, method = '' } = {}
+) {
   const saleId = String(sale._id);
   let built;
   try {
@@ -296,11 +306,19 @@ async function queueSale(db, scope, sale, settings, { now = new Date(), actor = 
     return finishCorrection(db, scope, unfinished, row);
   }
   const current = await activeRegistration(db, scope, saleId);
-  if (current && current.digest === digest) {
-    return current;
-  }
-  if (current && isSettlement(current.body, body)) {
-    // An open balance paid later is not a corrected receipt: registered as it was.
+  const sameReceipt = current && current.digest === digest;
+  if (sameReceipt || (current && isSettlement(current.body, body))) {
+    // An open balance paid later is not a corrected receipt: it stays as it
+    // was, and the payment is a transaction of its own (NFS=PAY). A part
+    // payment leaves the digest as it was (payments of an open receipt do
+    // not count), so the same receipt is looked at too.
+    if (hasOpenBalance(current.body)) {
+      await queueOpenBalancePayment(db, scope, current, body, settings, {
+        now,
+        actor: actor && (actor.id || actor.name) ? actor : receipt.saleActor(sale),
+        method,
+      });
+    }
     return current;
   }
   if (!current) {
@@ -328,6 +346,56 @@ async function queueSale(db, scope, sale, settings, { now = new Date(), actor = 
   }
   await collection(db).updateOne({ _id: voided._id }, { $unset: { held: '', held_at: '' } });
   return inserted;
+}
+
+/*
+ * The part of a registration's open balance paid since: one NFS=PAY row,
+ * sent once the registration is on record. Its id is the registration's and
+ * the amount already settled, so a save repeated after a stop in between
+ * finds the row it wrote instead of writing a second one.
+ */
+async function queueOpenBalancePayment(db, scope, current, next, settings, options = {}) {
+  const settled = { minor: current.settled_minor || 0, rows: current.settled_rows || [] };
+  const delta = receipt.openBalanceSettlement(current.body, next, settled, settings, {
+    method: options.method,
+  });
+  if (!delta.minor) {
+    return null;
+  }
+  let body;
+  try {
+    body = receipt.buildOpenBalancePayment(delta.lines, settings, {
+      now: options.now || new Date(),
+      actor: options.actor,
+    });
+  } catch (error) {
+    error.efrConversion = true;
+    throw error;
+  }
+  const id = `${current._id}-pay-${settled.minor}`;
+  let row = null;
+  try {
+    row = await insertRow(db, scope, {
+      _id: id,
+      kind: 'payment',
+      sale_id: current.sale_id,
+      sale_number: current.sale_number,
+      depends_on: current._id,
+      label: 'open balance',
+      operator: body.Tra.ESR.Opr || '',
+      body,
+      needs_start: needsStart(settings, 'payment'),
+    });
+  } catch (error) {
+    if (error?.code !== 11000) {
+      throw error;
+    }
+  }
+  await collection(db).updateOne(
+    { _id: current._id, settled_minor: current.settled_minor ?? { $exists: false } },
+    { $set: { settled_minor: settled.minor + delta.minor, settled_rows: delta.rows } }
+  );
+  return row;
 }
 
 /*
@@ -905,6 +973,17 @@ async function resolveBody(db, row, now) {
     }
     return { body: row.body };
   }
+  if (row.kind === 'payment' && row.depends_on) {
+    // A later payment of an open balance: after the receipt that left it open.
+    const registration = await collection(db).findOne({ _id: row.depends_on });
+    if (!registration || [STATE.REJECTED, STATE.CANCELLED].includes(registration.state)) {
+      return { cancel: true };
+    }
+    if (registration.state !== STATE.REGISTERED) {
+      return { stop: true };
+    }
+    return { body: row.body };
+  }
   if (row.kind === 'cash' && row.depends_on) {
     // The reversal of a pay-in/out: only once the movement it reverses is on record.
     const reversed = await collection(db).findOne({ _id: row.depends_on });
@@ -1145,7 +1224,7 @@ async function unpublished(db, scope, { limit = 200 } = {}) {
   return collection(db)
     .find({
       ...scopeFilter(scope),
-      kind: { $in: ['sale', 'return'] },
+      kind: { $in: ['sale', 'return', 'payment'] },
       state: { $in: [STATE.REGISTERED, STATE.REJECTED] },
       published_at: { $exists: false },
     })

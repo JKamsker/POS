@@ -5776,5 +5776,19 @@
   "lang_efr_print_confirm_title": "Is de bon afgedrukt?",
   "lang_efr_print_confirm": "Het fiscale register legt elke afgedrukte bon vast. Bevestig alleen als hij uit de printer kwam.",
   "lang_efr_print_confirm_yes": "Ja, afgedrukt",
-  "lang_efr_print_confirm_no": "Nee"
+  "lang_efr_print_confirm_no": "Nee",
+  "lang_efr_country_auto": "Automatisch: het land dat de EFR meldt",
+  "lang_efr_country_reported": "De EFR meldt",
+  "lang_efr_country_unknown": "De EFR heeft zijn land nog niet gemeld; tot dan gelden algemene regels.",
+  "lang_efr_country_mismatch": "Deze EFR is gebouwd voor",
+  "lang_efr_config_ok": "Bonkop naar de EFR verzonden.",
+  "lang_efr_config_failed": "De EFR heeft de bonkop niet overgenomen:",
+  "lang_efr_config_devices": "Invoerapparaten:",
+  "lang_efr_training_operators": "Medewerkers in trainingsmodus",
+  "lang_efr_training_operators_hint": "Gebruikersnamen of id's, gescheiden door komma's. Hun bonnen worden als trainingsbonnen geregistreerd.",
+  "lang_efr_company_number": "Belastingnummer van het bedrijf voor de bonkop",
+  "lang_efr_company_number_hint": "Duitsland: Steuernummer. Zweden: organisatienummer. Alleen verzonden met de bonkop.",
+  "lang_efr_send_config": "Bonkop naar de EFR sturen",
+  "lang_efr_send_config_hint": "Bedrijf, locatie en kassa van deze vestiging, en in Duitsland de gekoppelde handhelds als invoerapparaten. Uit laten als het EFR-profiel ze al bevat.",
+  "lang_efr_payment": "Betaling"
 }

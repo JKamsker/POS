@@ -363,6 +363,27 @@ function allowedUnit(unit, allowed) {
   return allowed[0];
 }
 
+/* Operators set to training mode, by user id or name: their receipts carry Test=1. */
+function isTrainingOperator(list, id, name) {
+  if (!Array.isArray(list) || !list.length) {
+    return false;
+  }
+  const wanted = [id, name]
+    .map((value) =>
+      String(value || '')
+        .trim()
+        .toLowerCase()
+    )
+    .filter(Boolean);
+  return list.some((entry) =>
+    wanted.includes(
+      String(entry || '')
+        .trim()
+        .toLowerCase()
+    )
+  );
+}
+
 /*
  * The head every transaction carries: when, which terminal, who.
  * `actor` is { id, name } of the operator.
@@ -377,11 +398,11 @@ function header(settings, actor, { now = new Date() } = {}) {
   if (settings.taxId) {
     esr.TaxId = clean(settings.taxId, 40);
   }
-  if (settings.test) {
-    esr.Test = '1';
-  }
   const operator = clean(actor?.id, 40);
   const operatorName = clean(actor?.name, 80);
+  if (settings.test || isTrainingOperator(settings.trainingOperators, operator, operatorName)) {
+    esr.Test = '1';
+  }
   if (operator) {
     esr.Opr = operator;
   } else if (operatorName) {
@@ -504,6 +525,9 @@ function linePositions(line, position, settings, profile, digits, sign, context)
   if (profile.positionReference && context.referenceFn) {
     pos.RFN = context.referenceFn;
   }
+  if (profile.inputDevice && context.device) {
+    pos.Dev = context.device;
+  }
   const rows = [pos];
   if (discountMinor > 0) {
     const mod = {
@@ -601,6 +625,10 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '',
   const ordered = orderTime(sale);
   const zone = settings.timeZone;
   const context = { registeredAt: efrDate(ordered || now, zone) };
+  // DE: the handheld that took the order, once the EFR knows it from Cfg.Dev.
+  if (settings.inputDevices) {
+    context.device = clean(sale.client?.device_id, 40);
+  }
 
   let position = 0;
   let linesMinor = 0;
@@ -697,7 +725,8 @@ function buildSaleTransaction(sale, settings = {}, { now = new Date(), tid = '',
     let minor = 0;
     if (status === 'paid') {
       minor = payableMinor;
-    } else if (status === 'partial' || [true, 'true'].includes(sale.partial_check)) {
+    } else if (/^partial/.test(status) || [true, 'true'].includes(sale.partial_check)) {
+      // "Partialy Paid" is how invoice payments and the sales list spell it.
       minor = toMinor(sale.partial_balance, digits);
     }
     if (minor) {
@@ -1018,6 +1047,105 @@ function buildReprintTransaction(
   return { Tra: { ESR: dup } };
 }
 
+const PAY_KEY = '|';
+
+function minorOf(rows, digits, keep) {
+  const out = new Map();
+  for (const row of rows || []) {
+    if (!keep(row)) {
+      continue;
+    }
+    const key = `${row.PayG}${PAY_KEY}${row.Dsc || ''}`;
+    out.set(key, (out.get(key) || 0) + toMinor(row.Amt, digits));
+  }
+  return out;
+}
+
+/**
+ * How much of a registered receipt's open balance got paid since, and with
+ * what. `registered` and `next` are register bodies of the same sale (same
+ * articles); `settled` is { minor, rows: [{ group, dsc, minor }] } of the
+ * payments already registered against it; `method` names the means of a
+ * payment recorded elsewhere (an invoice payment), which wins.
+ *
+ * @returns {{ minor: number, lines: { group, dsc, minor }[], rows: object[] }}
+ *   minor 0 when nothing new was paid; rows is the new `settled.rows`
+ */
+function openBalanceSettlement(registered, next, settled = {}, settings = {}, { method = '' } = {}) {
+  const digits = digitsOf(settings);
+  const before = registered?.Tra?.ESR?.PayA || [];
+  const after = next?.Tra?.ESR?.PayA || [];
+  const isOpen = (row) => row.PayG === 'open';
+  const tendered = (row) => !['open', 'change', 'rounding'].includes(row.PayG);
+  const total = (map) => [...map.values()].reduce((a, b) => a + b, 0);
+  const openBefore = total(minorOf(before, digits, isOpen));
+  const openAfter = total(minorOf(after, digits, isOpen));
+  const settledMinor = Number(settled.minor) || 0;
+  const minor = openBefore - settledMinor - Math.max(0, openAfter);
+  const earlier = new Map();
+  for (const row of Array.isArray(settled.rows) ? settled.rows : []) {
+    const key = `${row.group}${PAY_KEY}${row.dsc || ''}`;
+    earlier.set(key, (earlier.get(key) || 0) + (Number(row.minor) || 0));
+  }
+  if (minor <= 0) {
+    return { minor: 0, lines: [], rows: Array.isArray(settled.rows) ? settled.rows : [] };
+  }
+  const fallback = settings.defaultPaymentGroup || DEFAULT_PAYMENT_GROUP;
+  let lines = [];
+  const named = clean(method, 60);
+  if (named) {
+    lines = [{ group: paymentGroupFor(named, settings.paymentGroups, fallback), dsc: named, minor }];
+  } else {
+    // What the sale shows as tendered now, less what the receipt and earlier payments had.
+    const was = minorOf(before, digits, tendered);
+    const now = minorOf(after, digits, tendered);
+    for (const [key, amount] of now.entries()) {
+      const delta = amount - (was.get(key) || 0) - (earlier.get(key) || 0);
+      if (delta > 0) {
+        const cut = key.indexOf(PAY_KEY);
+        lines.push({ group: key.slice(0, cut), dsc: key.slice(cut + 1), minor: delta });
+      }
+    }
+    if (lines.reduce((sum, line) => sum + line.minor, 0) !== minor) {
+      // The sale's own rows do not add up to what was paid: one line for all of it.
+      const main = lines.sort((a, b) => b.minor - a.minor)[0];
+      lines = [{ group: main?.group || fallback, dsc: main?.dsc || 'Payment', minor }];
+    }
+  }
+  const rows = [...(Array.isArray(settled.rows) ? settled.rows : []), ...lines];
+  return { minor, lines, rows };
+}
+
+/**
+ * The later payment of an open balance (NFS=PAY, T 0.00): what was paid, and
+ * the open item cleared with a negative PayG "open" line.
+ *
+ * @param {{ group, dsc, minor }[]} lines  from openBalanceSettlement
+ */
+function buildOpenBalancePayment(lines, settings = {}, { now = new Date(), actor } = {}) {
+  const digits = digitsOf(settings);
+  const paid = (lines || []).filter((line) => line && line.minor > 0);
+  if (!paid.length) {
+    throw Object.assign(new Error('efr_payment_without_amount'), {
+      code: 'efr_payment_without_amount',
+    });
+  }
+  const total = paid.reduce((sum, line) => sum + line.minor, 0);
+  const esr = header(settings, actor, { now });
+  esr.NFS = 'PAY';
+  esr.T = money(0, digits);
+  esr.PayA = [
+    ...paid.map((line) => ({
+      _: 'Pay',
+      Dsc: clean(line.dsc, 60) || 'Payment',
+      PayG: PAYMENT_GROUPS.includes(line.group) ? line.group : DEFAULT_PAYMENT_GROUP,
+      Amt: money(line.minor, digits),
+    })),
+    { _: 'Pay', Dsc: 'Open balance', PayG: 'open', Amt: money(-total, digits) },
+  ];
+  return { Tra: { ESR: esr } };
+}
+
 /** A receipt without positions: the AT "Nullbeleg", a signed proof receipt. */
 function buildNullReceipt(actor, settings = {}, { now = new Date() } = {}) {
   return { Tra: { ESR: header(settings, actor, { now }) } };
@@ -1036,6 +1164,8 @@ module.exports = {
   buildOperatorEvent,
   buildReprintTransaction,
   buildNullReceipt,
+  buildOpenBalancePayment,
+  openBalanceSettlement,
   contentDigest,
   saleActor,
   efrDate,

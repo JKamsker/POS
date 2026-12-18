@@ -17,7 +17,7 @@ let client;
 let db;
 let server;
 let url;
-const efrState = { mode: 'ok', calls: [], tn: 0 };
+const efrState = { mode: 'ok', calls: [], tn: 0, country: '' };
 
 before(async () => {
   mongo = await MongoMemoryServer.create();
@@ -42,7 +42,11 @@ before(async () => {
         res.end(JSON.stringify(payload));
       };
       if (req.url === '/state') {
-        return send(200, { State: 'ok' });
+        return send(200, { State: 'ok', ...(efrState.country ? { Country: efrState.country } : {}) });
+      }
+      if (req.url.startsWith('/cfg')) {
+        const refused = efrState.cfgRefuse ? ['e-#INVALID Cmp'] : [];
+        return send(200, { _: 'Cfg', Result: { RC: 'OK', Warning: ['i-updated: Cmp', ...refused] } });
       }
       if (efrState.mode === 'down') {
         return res.destroy();
@@ -119,6 +123,8 @@ beforeEach(() => {
   efrState.mode = 'ok';
   efrState.calls = [];
   efrState.whileAnswering = null;
+  efrState.country = '';
+  efrState.cfgRefuse = false;
 });
 
 function newScope() {
@@ -542,7 +548,7 @@ test('IT: the sale is marked as printed by the fiscal printer; settings reject u
   const status = await efr.status(db, scope);
   assert.equal(status.country, 'IT');
   assert.equal(status.profile.fiscal_printer, true);
-  assert.equal(status.countries.length, 17);
+  assert.equal(status.countries.length, 18);
 });
 
 test('events do nothing while the EFR is off', async () => {
@@ -786,7 +792,25 @@ test('an open balance paid later is not a correction; a changed tender is', asyn
   await db.collection('sales').updateOne({ _id: sale._id }, { $set: { payment_status: 'Paid' } });
   const settled = await efr.afterSaleSaved(String(sale._id), context, { db });
   assert.equal(settled.fn, first.fn);
-  assert.equal(sent(), before, 'nothing is voided or registered again');
+  // Nothing is voided or registered again; the payment is its own NFS=PAY transaction.
+  assert.equal(sent(), before + 1);
+  const pay = efrState.calls[efrState.calls.length - 1].body.Tra.ESR;
+  assert.equal(pay.NFS, 'PAY');
+  assert.deepEqual(
+    pay.PayA.map((row) => [row.PayG, row.Amt]),
+    [
+      ['cash', '3.50'],
+      ['open', '-3.50'],
+    ]
+  );
+  const noted = await db.collection('sales').findOne({ _id: sale._id });
+  const payments = Object.values(noted.efr_payments || {});
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].status, 'registered');
+  assert.equal(payments[0].amount, '3.50');
+  // Saved again unchanged: nothing more to register.
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  assert.equal(sent(), before + 1);
 
   // A paid receipt whose tender changes (cash -> card) is corrected: void plus new registration.
   const paid = await insertSale(context, { sales_id: 'INV-2' });
@@ -1899,4 +1923,152 @@ test('a note whose sale is still being written is kept; an old orphan is dropped
     null
   );
   await db.collection('installation_unresolved').deleteMany({});
+});
+
+test('an invoice payment of part of the open balance registers just that part, by its method', async () => {
+  const context = newScope();
+  await enable(context);
+  const sale = await insertSale(context, {
+    payment_status: 'Unpaid',
+    sales_total: 10,
+    items: [
+      { name: 'Tea', item_quantity: 1, item_price: 10, tax: 10, tax_type: 'inclusive', total: 10 },
+    ],
+  });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  await db
+    .collection('sales')
+    .updateOne(
+      { _id: sale._id },
+      { $set: { payment_status: 'Partialy Paid', partial_balance: 4, payment_pending: 6 } }
+    );
+  await efr.afterSaleSaved(String(sale._id), context, { db, paymentMethod: 'Bank transfer' });
+  const pays = () =>
+    efrState.calls.filter((call) => call.body?.Tra?.ESR?.NFS === 'PAY').map((c) => c.body.Tra.ESR);
+  assert.deepEqual(
+    pays()[0].PayA.map((row) => [row.PayG, row.Dsc, row.Amt]),
+    [
+      ['creditcard', 'Bank transfer', '4.00'],
+      ['open', 'Open balance', '-4.00'],
+    ]
+  );
+  await db
+    .collection('sales')
+    .updateOne(
+      { _id: sale._id },
+      { $set: { payment_status: 'Paid', partial_balance: 10, payment_pending: 0 } }
+    );
+  await efr.afterSaleSaved(String(sale._id), context, { db, paymentMethod: 'Cash' });
+  assert.equal(pays().length, 2);
+  assert.deepEqual(
+    pays()[1].PayA.map((row) => [row.PayG, row.Amt]),
+    [
+      ['cash', '6.00'],
+      ['open', '-6.00'],
+    ]
+  );
+});
+
+test('a payment waits for its receipt, and is dropped if the receipt was refused', async () => {
+  const context = newScope();
+  await enable(context);
+  efrState.mode = 'bad';
+  const sale = await insertSale(context, { payment_status: 'Unpaid' });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  efrState.mode = 'ok';
+  const before = efrState.calls.length;
+  await db.collection('sales').updateOne({ _id: sale._id }, { $set: { payment_status: 'Paid' } });
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const pays = efrState.calls.slice(before).filter((c) => c.body?.Tra?.ESR?.NFS === 'PAY');
+  assert.equal(pays.length, 0, 'no payment against a receipt that is not on record');
+});
+
+test('country AUTO follows the EFR; a fixed country that differs is reported', async () => {
+  const context = newScope();
+  const scope = efr.scopeOf(context);
+  efrState.country = 'DE';
+  const saved = await efr.writeSettings(db, scope, {
+    enabled: true,
+    url,
+    tl: '001',
+    tt: '1',
+    country: 'auto',
+  });
+  assert.equal(saved.country_choice, 'AUTO');
+  assert.equal(saved.country, 'DE');
+  assert.equal((await efr.readSettings(db, scope)).country, 'DE');
+  let status = await efr.status(db, scope);
+  assert.equal(status.country, 'DE');
+  assert.equal(status.country_choice, 'AUTO');
+  assert.equal(status.country_mismatch, false);
+  // Saving another field keeps AUTO.
+  await efr.writeSettings(db, scope, { tt: '2' });
+  assert.equal((await efr.readSettings(db, scope)).country_choice, 'AUTO');
+  // A journal-only EFR: ZZ, generic rules.
+  efrState.country = 'ZZ';
+  status = await efr.status(db, scope);
+  assert.equal(status.country, 'ZZ');
+  assert.equal(status.profile.start_transaction, false);
+  // Fixed to AT while the EFR is a DE build: reported, never silently changed.
+  efrState.country = 'DE';
+  await efr.writeSettings(db, scope, { country: 'AT' });
+  status = await efr.status(db, scope);
+  assert.equal(status.country, 'AT');
+  assert.equal(status.efr_country, 'DE');
+  assert.equal(status.country_mismatch, true);
+  await assert.rejects(efr.writeSettings(db, scope, { country: 'XX' }), /Unknown EFR country/);
+});
+
+test('the receipt header is sent only when asked to, and a refused section is reported', async () => {
+  const context = newScope();
+  const scope = efr.scopeOf(context);
+  await enable(context, { country: 'AT' });
+  const cfgCalls = () => efrState.calls.filter((call) => call.path.startsWith('/cfg'));
+  assert.equal(cfgCalls().length, 0, 'off by default');
+  await efr.writeSettings(db, scope, { send_config: true });
+  assert.equal(cfgCalls().length, 1);
+  assert.equal(cfgCalls()[0].body.Cfg.Loc.TL, '001');
+  assert.equal(cfgCalls()[0].body.Cfg.Trm.SW, 'Posnic');
+  let status = await efr.status(db, scope);
+  assert.equal(status.config.ok, true);
+  efrState.cfgRefuse = true;
+  await efr.writeSettings(db, scope, { send_config: true });
+  status = await efr.status(db, scope);
+  assert.equal(status.config.ok, false);
+  assert.deepEqual(status.config.errors, ['e-#INVALID Cmp']);
+  // Once per start: a retry does not send it again.
+  const count = cfgCalls().length;
+  await efr.retry(db, scope);
+  assert.equal(cfgCalls().length, count);
+});
+
+test('training operators and DE input devices reach the receipt', async () => {
+  const context = newScope();
+  await enable(context, { training_operators: 'Anna, anna , Ben' });
+  const scope = efr.scopeOf(context);
+  assert.deepEqual((await efr.readSettings(db, scope)).training_operators, ['Anna', 'Ben']);
+  const sale = await insertSale(context);
+  await efr.afterSaleSaved(String(sale._id), context, { db });
+  const last = () => registers()[registers().length - 1].body.Tra.ESR;
+  assert.equal(last().Test, '1');
+
+  const de = newScope();
+  await db.collection('handsets').insertOne({
+    device_id: 'HH-1',
+    branch_id: new ObjectId(de.branchId),
+    model: 'Pixel',
+    platform: 'android',
+    app: 'captain',
+    app_version: '2.0',
+  });
+  await enable(de, { country: 'DE', send_config: true, company_number: '12/345' });
+  const cfg = efrState.calls.filter((call) => call.path.startsWith('/cfg')).pop().body.Cfg;
+  assert.equal(cfg.Cmp.TIN, '12/345');
+  assert.deepEqual(
+    cfg.Dev.map((dev) => dev.Id),
+    ['HH-1']
+  );
+  const handheld = await insertSale(de, { client: { device_id: 'HH-1' } });
+  await efr.afterSaleSaved(String(handheld._id), de, { db });
+  assert.equal(last().PosA[0].Dev, 'HH-1');
 });

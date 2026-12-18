@@ -31,11 +31,14 @@ PosnicPro.efrSettings = {
     },
     _countries: function (list, selected) {
         var esc = PosnicPro.efrSettings._esc;
+        var t = PosnicPro.efrSettings._t;
         /* Refresh and the event buttons reload the status only: a country the
            person picked but did not save stays selected. */
         var $country = $('#efr_country');
         if ($country.children().length > 1 && $country.val() !== null) { selected = $country.val(); }
-        var html = '<option value="">' + esc(PosnicPro.efrSettings._t('lang_efr_generic', 'Generic')) + '</option>';
+        var html = '<option value="">' + esc(PosnicPro.efrSettings._t('lang_efr_generic', 'Generic')) + '</option>' +
+            '<option value="AUTO"' + (selected === 'AUTO' ? ' selected' : '') + '>' +
+            esc(t('lang_efr_country_auto', 'Auto: the country the EFR reports')) + '</option>';
         (list || []).forEach(function (c) {
             html += '<option value="' + esc(c.code) + '"' + (c.code === selected ? ' selected' : '') + '>' +
                 esc(c.code + ' - ' + c.name) + '</option>';
@@ -51,7 +54,8 @@ PosnicPro.efrSettings = {
     _ready: function () {
         var self = PosnicPro.efrSettings;
         if (!self._haveSettings || !self._haveCountries || self._loaded) return;
-        $('#efr_country').val((self._saved && self._saved.country) || '');
+        var saved = self._saved || {};
+        $('#efr_country').val((saved.country_choice != null ? saved.country_choice : saved.country) || '');
         self._loaded = true;
     },
     /* Each load belongs to the branch selected when it started. A response
@@ -84,6 +88,9 @@ PosnicPro.efrSettings = {
             $('#efr_operator_ssns').val(PosnicPro.efrSettings._mapText(s.operator_ssns));
             $('#efr_non_taxable_group').val(s.non_taxable_group || 'E');
             $('#efr_claim_unstamped').prop('checked', s.claim_unstamped !== false);
+            $('#efr_training_operators').val((s.training_operators || []).join(', '));
+            $('#efr_send_config').prop('checked', s.send_config === true);
+            $('#efr_company_number').val(s.company_number || '');
             PosnicPro.efrSettings._haveSettings = true;
             PosnicPro.efrSettings._ready();
         });
@@ -111,7 +118,10 @@ PosnicPro.efrSettings = {
             operator_tins: PosnicPro.efrSettings._mapValue('operator_tins'),
             operator_ssns: PosnicPro.efrSettings._mapValue('operator_ssns'),
             non_taxable_group: $('#efr_non_taxable_group').val() || 'E',
-            claim_unstamped: $('#efr_claim_unstamped').is(':checked')
+            claim_unstamped: $('#efr_claim_unstamped').is(':checked'),
+            training_operators: $('#efr_training_operators').val(),
+            send_config: $('#efr_send_config').is(':checked'),
+            company_number: $('#efr_company_number').val()
         };
         PosnicPro.put({ url: 'efr/settings', data: JSON.stringify(body) }, function (response) {
             PosnicPro.alert(response.type, response.message);
@@ -129,7 +139,7 @@ PosnicPro.efrSettings = {
         PosnicPro.get({ url: 'efr/status' }, function (response) {
             if (generation !== PosnicPro.efrSettings._generation) return;
             var s = (response && response.data) || {};
-            PosnicPro.efrSettings._countries(s.countries, s.country || '');
+            PosnicPro.efrSettings._countries(s.countries, s.country_choice != null ? s.country_choice : (s.country || ''));
             var p = s.profile || {};
             var rules = [];
             if (p.start_transaction) rules.push(t('lang_efr_rule_tse', 'TSE start at the first article'));
@@ -138,7 +148,23 @@ PosnicPro.efrSettings = {
             if (p.operator_login) rules.push(t('lang_efr_rule_login', 'operators are logged in automatically'));
             if (p.opening_balance) rules.push(t('lang_efr_rule_opening', 'open the day with the opening balance (open the cash register)'));
             if (p.reprint) rules.push(t('lang_efr_rule_reprint', 'reprints are registered'));
-            $('#efr_country_hint').text(s.country ? (p.name + (rules.length ? ': ' + rules.join(', ') : '')) : t('lang_efr_country_hint', 'Decides which country rules are added to every transaction.'));
+            var hint = s.country ? (p.name + (rules.length ? ': ' + rules.join(', ') : '')) : t('lang_efr_country_hint', 'Decides which country rules are added to every transaction.');
+            if (s.country_choice === 'AUTO') {
+                hint = (s.efr_country ? t('lang_efr_country_reported', 'The EFR reports') + ' ' + s.efr_country + '. ' : t('lang_efr_country_unknown', 'The EFR has not reported its country yet; generic rules apply until it does.') + ' ') + (s.country ? hint : '');
+            }
+            if (s.country_mismatch) {
+                hint = t('lang_efr_country_mismatch', 'This EFR is built for') + ' ' + s.efr_country + '. ' + hint;
+            }
+            $('#efr_country_hint').text(hint).toggleClass('text-danger', s.country_mismatch === true).toggleClass('text-muted', s.country_mismatch !== true);
+            var cfg = s.config;
+            var cfgLine = '';
+            if (cfg) {
+                cfgLine = cfg.ok ? t('lang_efr_config_ok', 'Receipt header sent to the EFR.') : t('lang_efr_config_failed', 'The EFR did not take the receipt header:') + ' ' + (cfg.errors || []).join('; ');
+                if (cfg.devices && cfg.devices.length) {
+                    cfgLine += ' ' + t('lang_efr_config_devices', 'Input devices:') + ' ' + cfg.devices.length;
+                }
+            }
+            $('#efr_config_status').text(cfgLine).toggle(Boolean(cfgLine)).toggleClass('text-danger', Boolean(cfg && !cfg.ok)).toggleClass('text-muted', Boolean(cfg && cfg.ok));
             $('#efr_logout_button').toggle(p.operator_login === true);
             var line;
             if (!s.enabled) {
